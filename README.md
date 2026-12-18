@@ -1,2 +1,82 @@
-# Build-Quality-and-Cleanup
-Audit Python, Rust and mixed projects after a working build. Track findings, preserve test evidence and measure cleanup before final verification.
+# Run Build Quality and Cleanup
+
+Run after passing build tests and before final verification.
+Read [agent duties and gates](AGENTS.md) and [the contract](REQUIREMENTS.md).
+For evidence follow [protocol](PROTOCOL.md).
+
+## Start BUILD cleanup
+
+Open PowerShell in this folder:
+
+```powershell
+$python = '..\.build-quality-env\Scripts\python.exe'
+& $python -B audit.py audit --compact --project 'C:\project' --mode python --scope 'C:\scope.json' --runs-dir 'C:\audit-runs'
+```
+
+Choose `python`, `rust`, or `mixed`.
+Adapt [the scope example](scope.example.json) outside inspected content. Preserve exact keys and nested structures. Declare actual provenance.
+Keep runs outside inspected/protected content; supply absolute `audit.py` paths when invoking elsewhere.
+
+## Declare scope values
+
+Use relative paths/globs; supply absolute file paths for `readable_external`.
+Declare entrypoint `kind` as `executable`, `library`, `test`, or `resource`; list configuration IDs in `configs`.
+Supply configurations with unique `id`, `facts`, and `tests`.
+Allow string facts `python_version`, `rust_edition`, `target`, `platform`; use distinct string-array `features`.
+Supply tests with unique `id`, exact string-array `argv`, and relative `cwd`.
+Supply `protected` entries with `path`, nonempty `provenance`, and `kind` of `external` or `history`.
+Supply `readable_external` entries with absolute `path` and nonempty `provenance`; preserve original locations.
+Supply `embedded_prose` entries with `path`, inclusive integer `start_line`/`end_line`, and `role` of `prompt` or `documentation`.
+Select `markdown-reference`, `file-hardlink`, or both in `pointer_forms`.
+
+## Complete the agent loop
+
+Inspect findings. Execute declared tests separately. Record actual transcripts and file reviews per configuration.
+Confirm `baseline_frozen` before repairs. Preserve assertions, protected sources and behavior.
+Verify, rerun tests, submit candidate evidence and verify again. Hand off the snapshot, ledger, exclusions and contracts only after success.
+
+Set `$run` to the issued ledger path:
+
+```powershell
+$run = 'C:\audit-runs\RUN\run.jsonl'
+Get-Content -Raw 'C:\evidence.json' | & $python -B audit.py record --compact --run $run
+& $python -B audit.py verify --summary --run $run
+```
+
+Inspect `compliance_status`, `cleanup_status`, category deltas, `run.jsonl`, and bounded `SUMMARY.md`.
+Check [completion gates](AGENTS.md) before handoff.
+
+## Choose one output format
+
+Choose one flag for audit, record or verify, including recovery. Omit flags for original JSON.
+Use `--summary` for gates, counts and rule status. Expect no individual findings or detailed lists.
+Use `--compact` for lossless review. Check `view` before decoding. Expect full output without a view on ambiguous finding IDs.
+Resolve `evidence_request_ids` against pending findings by `finding_id` in order.
+For each pending or resolved finding with `manifest_refs`, collect zero-based entries from `manifests` in order.
+Restore that list as `observed` for null `manifest_field`. Otherwise restore the named field inside `observed`.
+Keep indexes response-local. Inspect all required items.
+
+## Recover or relocate
+
+Keep the guard file beside its ledger; preserve recovery parents unchanged.
+Recover into a fresh directory:
+
+```powershell
+& $python -B audit.py verify --run $run --recover-to 'C:\audit-runs\RECOVERY'
+```
+
+Start another run when its original baseline never completed.
+Install Python 3.14 and [pinned dependencies](requirements.txt) in an external virtual environment when relocating.
+Defer compiler installation until actual Rust tests.
+
+## Validate installation
+
+```powershell
+& $python -B -m unittest discover -s tests -v
+```
+
+## Navigate responsibilities
+
+Use audit.py for commands, common.py for policy, scope.py for identities and storage.py for ledger recovery.
+Trace checks from engine.py through code_checks.py, python_syntax.py, rust_checks.py, text_checks.py and repo_checks.py.
+Check protection and totals in contracts.py. Check testimony and baseline coverage in evidence.py.

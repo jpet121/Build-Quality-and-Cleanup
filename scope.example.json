@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "maintained": ["**/*"],
+  "protected": [],
+  "entrypoints": [
+    {"path": "README.md", "kind": "resource", "configs": ["desktop"]},
+    {"path": "audit.py", "kind": "executable", "configs": ["desktop"]},
+    {"path": "tests/test_cli.py", "kind": "test", "configs": ["desktop"]}
+  ],
+  "configurations": [
+    {
+      "id": "desktop",
+      "facts": {"python_version": "3.14", "platform": "Windows"},
+      "tests": [
+        {
+          "id": "cli-integration",
+          "argv": ["..\\.build-quality-env\\Scripts\\python.exe", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"],
+          "cwd": "."
+        }
+      ]
+    }
+  ],
+  "document_globs": ["**/*.md", "**/*.txt"],
+  "embedded_prose": [],
+  "pointer_forms": ["markdown-reference", "file-hardlink"],
+  "readable_external": []
+}
