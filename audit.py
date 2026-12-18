@@ -230,6 +230,7 @@ def main():
     verify.add_argument("--recover-to")
     for command in (audit, record, verify):
         views = command.add_mutually_exclusive_group()
+        views.add_argument("--packed", action="store_true", help="Share columns and use response-local request rows")
         views.add_argument("--compact", action="store_true", help="Share manifests and return request IDs")
         views.add_argument("--summary", action="store_true", help="Show gates and counts without review details")
     try:
@@ -237,8 +238,11 @@ def main():
         code, result = {"audit": start_run, "record": record_evidence, "verify": verify_run}[
             arguments.command
         ](arguments)
-        if arguments.compact or arguments.summary:
+        if arguments.packed or arguments.compact or arguments.summary:
             result = response_view(result, arguments.summary)
+            if arguments.packed:
+                from views import pack
+                result = pack(result)
             print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
         else:
             print(json.dumps(result, ensure_ascii=False))

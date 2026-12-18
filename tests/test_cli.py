@@ -760,6 +760,12 @@ class ProjectFlow(unittest.TestCase):
         arguments = ('verify', '--run', full['ledger'])
         status, compact = self.invoke(*arguments, '--compact')
         self.assertEqual(status, code)
+        from views import unpack
+        packed_code, packed = self.invoke(*arguments, '--packed')
+        self.assertEqual(packed_code, code)
+        self.assertEqual(packed['view'], 'packed-v1')
+        self.assertEqual(unpack(packed), compact)
+        self.assertEqual(self.invoke(*arguments, '--packed', '--summary')[0], 3)
         self.assertEqual(compact.pop('view'), 'compact-v1')
         manifests = compact.pop('manifests')
         for item in compact['findings'] + compact['resolved_findings']:

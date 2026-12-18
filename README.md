@@ -56,6 +56,20 @@ For each pending or resolved finding with `manifest_refs`, collect zero-based en
 Restore that list as `observed` for null `manifest_field`. Otherwise restore the named field inside `observed`.
 Keep indexes response-local. Inspect all required items.
 
+## Read a saved review
+
+Save UTF-8 JSON outside the target on the original operation. Use `--packed` for shared columns and zero-based request positions. Check the returned view for fallback. Keep the complete file. Run these read-only examples against packed-v1 or compact-v1 responses.
+
+```text
+python -B views.py result.json --rule REQ-01
+python -B views.py result.json --finding FINDING_ID
+python -B views.py result.json --stat assertions
+python -B views.py result.json --unpack
+```
+
+Unpack restores compact-v1. Use --pack to convert an existing compact response. A partial-v1 slice retains recorded gates and original manifest indexes as string keys. It cannot establish current verification or complete coverage.
+Run `python -B views.py PROFILE_DIRECTORY --profiles` on the original handoff or an exact relocated copy. The supplied directory must contain MEASURE_CODE.md, MEASURE_REPO.md and MEASURE_DOCS_AND_GATES.md. Preserve source bytes and provenance. Stop if any pinned SHA-256 differs.
+
 ## Recover or relocate
 
 Keep the guard file beside its ledger; preserve recovery parents unchanged.

@@ -10,7 +10,7 @@ For evidence submission follow [protocol](PROTOCOL.md).
 
 Prefer `verify --run <ledger> --summary` for current gate checks. Verification appends events.
 Use the saved SUMMARY.md for read-only orientation. Never infer completion from it.
-Select `--compact` for complete review data. Keep large JSON outside context and inspect relevant fields locally.
+Save `--packed` or `--compact` outside the target. Inspect saved slices with views.py. Keep full review coverage.
 Omit both flags for the original format. Never repeat a write just to change views.
 Treat exit 3 as invalid input, 2 as incomplete or conflicting, 1 as violations and 0 as verification pass.
 Require explicit verification, compliance_status=pass and cleanup_succeeded=true for BUILD.
@@ -25,9 +25,8 @@ Compare category bytes, lines, files, duplicates, limits, assertions, tests and 
 
 ## Preserve contracts and measure cleanup
 
-Use the selected measurement profiles from the requirements handoff.
-Check MEASURE_CODE.md, MEASURE_REPO.md and MEASURE_DOCS_AND_GATES.md against their approved versions.
-Keep dependent checks unverified if a required profile is unavailable.
+Use the approved measurement profiles in the requirements handoff.
+Verify all three pinned files with views.py --profiles before use. Missing or changed profiles block dependent checks.
 Freeze actual original tests and contracts before repair. Preserve assertions from intake.
 After edits rerun verification and tests. Submit current reviews. Explain baseline reuse only for identical snapshots.
 Preserve protected identities and locations, debug values, counts, provenance, run associations, partial ledgers and immutable recovery parents.
