@@ -29,7 +29,8 @@ Replace placeholders with actual producer, source hashes, reasoning, and support
 Submit an object or nonempty array to `record`; choose `pass`, `fail`, `unverified`, or `conflict` after inspection.
 Use `@project` and its snapshot ID only for requested project artifacts.
 Cite actual consumers/contracts; reject fabricated testimony and generic all-clear claims.
-Keep sequencing, hashes, snapshots, freezing, and completion CLI-owned; treat submitted claims as agent testimony.
+Copy each emitted locator exactly. Recheck ambiguous older file reviews against the individual items.
+Leave sequencing, hashes, snapshots, freezing and completion to the CLI. Treat claims as agent testimony.
 
 ## Supply execution payloads
 

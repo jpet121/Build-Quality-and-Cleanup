@@ -13,9 +13,9 @@ $python = '..\.build-quality-env\Scripts\python.exe'
 & $python -B audit.py audit --compact --project 'C:\project' --mode python --scope 'C:\scope.json' --runs-dir 'C:\audit-runs'
 ```
 
-Choose `python`, `rust`, or `mixed`.
-Adapt [the scope example](scope.example.json) outside inspected content. Preserve exact keys and nested structures. Declare actual provenance.
-Keep runs outside inspected/protected content; supply absolute `audit.py` paths when invoking elsewhere.
+Use `python`, `rust` or `mixed`. Edit [scope](scope.example.json) outside the target. Keep keys, nesting and true provenance.
+Store runs outside target and protected paths. Elsewhere use absolute `audit.py`.
+If a directory scan fails, restore access and rerun.
 
 ## Declare scope values
 

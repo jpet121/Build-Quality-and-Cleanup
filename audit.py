@@ -1,4 +1,5 @@
 import argparse
+from operator import itemgetter
 import json
 from pathlib import Path
 import sys
@@ -8,7 +9,7 @@ sys.dont_write_bytecode = True
 
 from common import digest, inside, issue, require, strict_json
 from engine import assess
-from evidence import baseline_pending, evaluate, validate_event
+from evidence import baseline_pending, evaluate, review_keys, validate_event
 from scope import validate_plan
 from storage import (
     original_contract,
@@ -73,8 +74,9 @@ def record_evidence(arguments):
             baseline is not None or identifier == original,
             "Stale original baseline; complete evidence before repairs",
         )
+        available = review_keys(snapshot, identifier, findings, baseline)
         for value in values:
-            validate_event(value, snapshot, identifier, findings, stats, baseline)
+            validate_event(value, snapshot, identifier, available, stats, baseline)
         for value in values:
             append_event(ledger, events, value['kind'], value)
         if baseline is None and not baseline_pending(snapshot, identifier, findings, stats, events):
@@ -168,21 +170,22 @@ def response_view(result, summary):
         view["request_count"] = len(requests)
         view["finding_count"] = len(view.pop("findings"))
         view.pop("resolved_findings")
-        stats = view["stats"]
-        view["stats"] = {key: value for key, value in stats.items() if not isinstance(value, list)}
-        view["detail_counts"] = {key: len(value) for key, value in stats.items() if isinstance(value, list)}
-        return view
+        counts = {}
+        stats = view["stats"].copy()
+        for key, value in view["stats"].items():
+            if isinstance(value, list):
+                counts[key] = len(stats.pop(key))
+        return dict(view, stats=stats, detail_counts=counts)
     # A single ambiguous identifier makes ID-based selection unsafe.
-    ids = [item["finding_id"] for group in ("findings", "resolved_findings")
-           for item in result.get(group, ())]
+    ids = list(map(itemgetter("finding_id"), result["findings"] + result.get("resolved_findings", [])))
 
     if len(ids) != len(set(ids)):
         return result
-    view.update(view="compact-v1", evidence_request_ids=[item["finding_id"] for item in requests])
+    view.update(view="compact-v1", evidence_request_ids=list(map(itemgetter("finding_id"), requests)))
     pool = {}
     for name in ("findings", "resolved_findings"):
         view[name] = [pack_finding(item, pool) for item in result[name]]
-    view["manifests"] = [entry for _, entry in pool.values()]
+    view["manifests"] = list(map(itemgetter(1), pool.values()))
     return view
 
 

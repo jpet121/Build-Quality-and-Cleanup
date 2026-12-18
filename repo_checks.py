@@ -38,20 +38,48 @@ def exact_content(objects, snapshot):
     return findings, excess
 
 
+def pair_similarity(first, second, unit):
+    """Return the exact qualifying ratio or zero for a rejected pair."""
+    if unit == "text_lines":
+        first, _ = content_sequence(first)
+        second, _ = content_sequence(second)
+    shorter, longer = sorted((first, second), key=len)
+    length = len(shorter)
+    if not length:
+        return 0.0
+    # An entire matching prefix or suffix reaches the upper bound in both
+    # directions. Avoid quadratic matching on repeated lines in appended logs.
+    if longer[:length] == shorter or longer[-length:] == shorter:
+        return 2.0 * length / (length + len(longer))
+    # Disjoint sequences cannot contribute even one matching block.
+    # Keep the multiset bound for pairs with some shared content.
+    if set(shorter).isdisjoint(longer):
+        return 0.0
+    forward = SequenceMatcher(None, first, second, autojunk=False)
+    # Multiset overlap bounds both directions, even with repeated lines.
+    if forward.quick_ratio() <= 0.80:
+        return 0.0
+    return max(
+        forward.ratio(),
+        SequenceMatcher(None, second, first, autojunk=False).ratio(),
+    )
+
+
 def near_content(objects, snapshot):
+    sources = snapshot["files"] + snapshot["external"]
+    records = dict(zip(map(itemgetter("path"), sources), sources))
     findings = []
     for left, right in combinations(objects.values(), 2):
         if left["sha256"] == right["sha256"]:
             continue
-        raw_left = read_source(snapshot, left["path"])
-        a, text_a = content_sequence(raw_left)
-        raw_right = read_source(snapshot, right["path"])
-        b, text_b = content_sequence(raw_right)
-        first, second = (a, b) if text_a and text_b else (raw_left, raw_right)
-        ratio = max(
-            SequenceMatcher(None, first, second, autojunk=False).ratio(),
-            SequenceMatcher(None, second, first, autojunk=False).ratio(),
-        )
+        # At most the shorter sequence can match. Mixed pairs compare bytes.
+        unit = "size" if None in (left["text_lines"], right["text_lines"]) else "text_lines"
+        x, y = left[unit], right[unit]
+        if 5 * min(x, y) <= 2 * (x + y):
+            continue
+        first = read_source(snapshot, left["path"], records)
+        second = read_source(snapshot, right["path"], records)
+        ratio = pair_similarity(first, second, unit)
         if ratio > 0.80:
             findings.append(
                 issue(
@@ -68,6 +96,8 @@ def near_content(objects, snapshot):
 
 def pointer_findings(snapshot):
     findings = []
+    if max(map(itemgetter('links'), snapshot['files']), default=0) < 2:
+        return findings
     alias_paths = defaultdict(dict)
     for record in snapshot['files'] + snapshot['external']:
         alias_paths[record['object_id']][Path(record['path'])] = record['path']
@@ -128,6 +158,9 @@ def resolve_reference(snapshot, path, reference):
 
 def reference_edges(snapshot):
     known = {item["path"]: item for item in snapshot["files"]}
+    records = known.copy()
+    external = snapshot["external"]
+    records.update(zip(map(itemgetter("path"), external), external))
     edges, findings = defaultdict(set), []
     for path, record in known.items():
         if record["role"] != "maintained":
@@ -137,17 +170,19 @@ def reference_edges(snapshot):
         if not document:
             continue
         try:
-            text = read_source(snapshot, path).decode("utf-8")
+            text = read_source(snapshot, path, records).decode("utf-8")
         except UnicodeError:
             continue
         references = re.finditer(r"\[[^\]]*\]\(([^)]+)\)", text)
+        cursor, line = 0, 1
         for index, match in enumerate(references, 1):
             reference = match.group(1)
             target, problems = resolve_reference(snapshot, path, reference)
             findings.extend(problems)
             if target is not None:
                 edges[path].add(target)
-                line = text.count('\n', 0, match.start()) + 1
+                line += text.count('\n', cursor, match.start())
+                cursor = match.start()
                 findings.append(issue(
                     'REQ-14', path, {'reference': reference, 'target': target, 'locator': f'line:{line}:link:{index}'},
                     'verified current pointer consumer', 'Review this link and its retained content',
@@ -310,6 +345,9 @@ def inspect_repository(snapshot):
 def index_relationship(snapshot):
     findings = []
     records = {item["path"]: item for item in snapshot["files"]}
+    sources = records.copy()
+    external = snapshot["external"]
+    sources.update(zip(map(itemgetter("path"), external), external))
     for entry in snapshot["vcs"].get("entries", []):
         path = entry["path"]
         record = records.get(path)
@@ -324,7 +362,7 @@ def index_relationship(snapshot):
                 "Git index entry is missing or unresolved in the working tree",
                 "unverified", request_type='capability'))
             continue
-        raw = read_source(snapshot, path)
+        raw = read_source(snapshot, path, sources)
         algorithm = "sha256" if len(entry["blob"]) == 64 else "sha1"
         blob = hashlib.new(algorithm, b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
         if blob != entry["blob"]:

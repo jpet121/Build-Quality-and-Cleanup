@@ -1,3 +1,5 @@
+from collections import Counter
+from operator import itemgetter
 from common import issue
 from code_checks import inspect_code
 from text_checks import inspect_text
@@ -27,15 +29,16 @@ def assess(root, mode, plan):
     findings.extend(contract_reviews(snapshot, stats["assertions"]))
     _, current_id, _ = capture(snapshot["root"], snapshot["mode"], snapshot["configuration"])
     if current_id != identifier:
-        findings.append(
-            issue(
-                "REQ-31",
-                "@project",
-                current_id,
-                identifier,
-                "Source/configuration/index changed during analysis", status="unverified",
-
-
-            )
-        )
+        findings.append(issue("REQ-31", "@project", current_id, identifier,
+                              "Source/configuration/index changed during analysis",
+                              status="unverified", request_type="capability"))
+    # Never let testimony about one item discharge a sibling with the same address.
+    address = itemgetter("rule_id", "path", "locator")
+    counts = Counter(map(address, findings))
+    seen = Counter()
+    for item in findings:
+        if counts[address(item)] > 1:
+            key = item["finding_id"]
+            seen[key] += 1
+            item["locator"] += f"#{key}.{seen[key]}"
     return snapshot, identifier, findings, stats

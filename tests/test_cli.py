@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 CLI = Path(__file__).resolve().parents[1] / 'audit.py'
@@ -22,6 +23,37 @@ def evidence_event(snapshot_id, configuration_id, phase, session_id, kind, **pay
 
 
 class CommandContract(unittest.TestCase):
+    def test_concurrent_project_fixtures_are_independent(self):
+        left = ProjectFlow()
+        right = ProjectFlow()
+        left.setUp()
+        try:
+            right.setUp()
+            try:
+                left.source.write_bytes(b'changed')
+                self.assertNotEqual(left.base, right.base)
+                self.assertNotEqual(left.source.read_bytes(), right.source.read_bytes())
+            finally:
+                right.tearDown()
+            self.assertFalse(right.base.exists())
+            self.assertTrue(left.source.exists())
+        finally:
+            left.tearDown()
+        self.assertFalse(left.base.exists())
+
+    def test_cleanup_rejects_a_changed_scratch_boundary(self):
+        fixture = ProjectFlow()
+        with tempfile.TemporaryDirectory() as root:
+            with patch.dict(os.environ, AUDIT_TEST_ROOT=root):
+                fixture.setUp()
+                try:
+                    with patch.dict(os.environ, AUDIT_TEST_ROOT=str(fixture.project)), self.assertRaises(AssertionError):
+                        fixture.tearDown()
+                    self.assertTrue(fixture.source.exists())
+                finally:
+                    fixture.tearDown()
+                self.assertFalse(fixture.base.exists())
+
     def test_unknown_command_returns_structured_invalid_invocation(self):
         completed = subprocess.run(
             [sys.executable, '-B', str(CLI), 'unknown'],
@@ -77,6 +109,26 @@ class ProjectFlow(unittest.TestCase):
     def audit(self, mode='python'):
         return self.invoke('audit', '--project', self.project, '--mode', mode,
                            '--scope', self.plan_path, '--runs-dir', self.runs)
+
+    def test_review_is_bound_to_one_helper(self):
+        self.source.write_text('def alpha(): return 1\ndef beta(): return 2\n', encoding='utf-8')
+        _, result = self.audit()
+        requests = [r for r in result['findings'] if r['rule_id'] == 'REQ-08']
+        self.assertEqual(len(requests), 2)
+        self.assertNotEqual(requests[0]['locator'], requests[1]['locator'])
+        sha = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        event = evidence_event(result['snapshot_id'], 'default', 'baseline', 'helper-fixture',
+                               'semantic_evidence', rule_ids=['REQ-08'], status='pass',
+                               artifact=dict(path='main.py', source_sha256=sha, locator='file'),
+                               rationale='Exercise single-helper testimony routing in this fixture.',
+                               evidence=[dict(path='main.py', sha256=sha, locator='line:1')])
+        args = ('record', '--run', result['ledger'])
+        self.assertEqual(self.invoke(*args, event=event)[0], 3)
+        event['artifact']['locator'] = requests[0]['locator']
+        code, answer = self.invoke(*args, event=event)
+        self.assertEqual(code, 2)
+        remaining = [r['locator'] for r in answer['findings'] if r['rule_id'] == 'REQ-08']
+        self.assertEqual(remaining, [requests[1]['locator']])
 
     def test_audit_preserves_source_and_creates_nonpassing_baseline(self):
         original = self.source.read_bytes()
@@ -168,7 +220,7 @@ class ProjectFlow(unittest.TestCase):
         subprocess.run(['git', '-C', str(self.project), 'init', '-q'], check=True, capture_output=True)
         subprocess.run(['git', '-C', str(self.project), 'config', 'core.autocrlf', 'false'], check=True, capture_output=True)
 
-    def submit_fixture_semantic(self, result, request):
+    def submit_fixture_semantic(self, result, request, *options):
         path = request["path"]
         literals = {'README.md': 'Inspect the selected project.\n',
                     'REQUIREMENTS.md': 'Preserve the inspection instruction.\n',
@@ -200,7 +252,7 @@ class ProjectFlow(unittest.TestCase):
             rationale="Inspect the verified literal fixture contract, preserve its instruction or debug values, and retain the declared consumer.",
             evidence=[reference],
         )
-        return self.invoke("record", "--run", result["ledger"], event=event)
+        return self.invoke("record", "--run", result["ledger"], *options, event=event)
 
     def submit_fixture_test(self, result, request):
         command = self.plan["configurations"][0]["tests"][0]["argv"]
@@ -770,7 +822,7 @@ class ProjectFlow(unittest.TestCase):
         manifests = compact.pop('manifests')
         for item in compact['findings'] + compact['resolved_findings']:
             if 'manifest_refs' in item:
-                entries = [manifests[i] for i in item.pop('manifest_refs')]
+                entries = list(map(manifests.__getitem__, item.pop('manifest_refs')))
                 field = item.pop('manifest_field')
                 if field is None:
                     item['observed'] = entries
@@ -795,11 +847,7 @@ class ProjectFlow(unittest.TestCase):
         _, initial = self.audit()
         request = next(r for r in initial['evidence_requests'] if r.get('request_type') == 'semantic')
         invoke = self.invoke
-        self.invoke = lambda *args, event: invoke(*args, '--compact', event=event)
-        try:
-            _, recorded = self.submit_fixture_semantic(initial, request)
-        finally:
-            self.invoke = invoke
+        _, recorded = self.submit_fixture_semantic(initial, request, '--compact')
         self.assertEqual(recorded['view'], 'compact-v1')
         self.assertEqual(recorded['accepted']['count'], 1)
         self.assertTrue(recorded['resolved_findings'])

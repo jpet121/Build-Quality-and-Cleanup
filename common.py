@@ -84,7 +84,7 @@ def content_sequence(raw):
     try:
         text = raw.decode("utf-8")
         if "\0" not in text:
-            return text.replace("\r\n", "\n").replace("\r", "\n").splitlines(), True
+            return text.splitlines(), True
     except UnicodeError:
         pass
     return raw, False
@@ -127,8 +127,9 @@ def checked_path(root, relative):
     return path
 
 
-def read_source(snapshot, relative):
-    records = {item["path"]: item for item in snapshot["files"] + snapshot["external"]}
+def read_source(snapshot, relative, records=None):
+    if records is None:
+        records = {item["path"]: item for item in snapshot["files"] + snapshot["external"]}
     require(relative in records, f"Uncaptured source: {relative}")
     path = Path(relative)
     if not path.is_absolute():

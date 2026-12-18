@@ -29,31 +29,37 @@ def word_tokens(text):
 
 def sentence_tokens(text):
     text = LINK.sub(r"\1", text)
-
-    def inline(match):
+    chunks = []
+    start = 0
+    for match in CODE.finditer(text):
+        chunks.append(text[start:match.start()])
         content = match.group(1)
         try:
             node = ast.parse(content, mode="eval").body
             natural = (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
+                isinstance(getattr(node, 'value', None), str)
                 and len(word_tokens(node.value)) > 1
             )
-            return content if natural else " ProtectedToken "
+            replacement = content if natural else " ProtectedToken "
         except SyntaxError:
             command = re.match(r"^(?:python|cargo|git|node|pip|py|rustc)\b", content)
-            return " ProtectedToken " if command else content
+            replacement = " ProtectedToken " if command else content
 
-    text = CODE.sub(inline, text)
-    url = re.compile(r"https?://[^\s<>]+")
-    text = url.sub(
-        lambda match: " ProtectedToken "
-        + match.group(0)[len(match.group(0).rstrip(".!?,;:")) :],
-        text,
-    )
+        chunks.append(replacement)
+        start = match.end()
+    chunks.append(text[start:])
+    text = "".join(chunks)
+    chunks = []
+    start = 0
+    for match in re.finditer(r"https?://[^\s<>]+", text):
+        chunks.append(text[start:match.start()])
+        chunks.append(" ProtectedToken ")
+        start = match.start() + len(match.group().rstrip(".!?,;:"))
+    chunks.append(text[start:])
+    text = "".join(chunks)
     text = ABBREVIATIONS.sub(" ProtectedToken ", text)
     text = re.sub(r"\d+(?:\.\d+)+", " ProtectedToken ", text)
-    return [word_tokens(unit) for unit in re.split(r"[.!?]+", text) if word_tokens(unit)]
+    return list(filter(None, map(word_tokens, re.split(r"[.!?]+", text))))
 
 
 def table_cells(line):

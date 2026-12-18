@@ -138,9 +138,8 @@ def file_record(path, root, role):
 
 
 def inventory(root, plan):
-    records, findings = [], []
-    paths, traversal = walk_sources(root)
-    findings.extend(traversal)
+    records = []
+    paths, findings = walk_sources(root)
     for path in paths:
         relative = path.relative_to(root).as_posix()
         role = path_role(relative, plan)
@@ -154,7 +153,9 @@ def inventory(root, plan):
                             'Cannot capture source coherently', 'unverified')
             finding.update(request_type='capability', baseline_blocking=True)
             findings.append(finding)
-    for declaration in plan['entrypoints'] + plan['protected']:
+    # An entrypoint may also be protected. Report a missing path once.
+    declarations = plan['entrypoints'] + plan['protected']
+    for declaration in {row['path']: row for row in declarations}.values():
         path = checked_path(root, declaration['path'])
         if not path.exists():
             finding = issue('REQ-31', declaration['path'], 'declared path missing',
@@ -167,25 +168,19 @@ def inventory(root, plan):
 def walk_sources(root):
     paths = []
     findings = []
-    for current, directories, names in os.walk(root, followlinks=False):
+    errors = []
+    for current, directories, names in os.walk(root, onerror=errors.append, followlinks=False):
         here = Path(current)
         if here == root:
             directories[:] = sorted(set(directories) - {".git"})
             names = list(set(names) - {".git"})
-        for name in sorted(directories.copy()):
+        for name in sorted(directories):
             path = here / name
             if has_path_link(path):
                 directories.remove(name)
-                findings.append(
-                    issue(
-                        "REQ-27",
-                        path.relative_to(root).as_posix(),
-                        "directory link",
-                        "bounded supported scope",
-                        "Unsupported directory link",
-                        "unverified",
-                    )
-                )
+                findings.append(issue("REQ-27", path.relative_to(root).as_posix(), "directory link",
+                                      "bounded supported scope", "Unsupported directory link", "unverified",
+                                      request_type="capability", baseline_blocking=True))
         for name in sorted(names):
             path = here / name
             if path.is_symlink():
@@ -196,13 +191,13 @@ def walk_sources(root):
                         "file symlink",
                         "supported pointer",
                         "Unsupported file symlink",
-                        "unverified",
+                        "unverified", request_type="capability", baseline_blocking=True,
                     )
                 )
             else:
                 paths.append(path)
-    for finding in findings:
-        finding.update(request_type="capability", baseline_blocking=True)
+    if errors:
+        raise errors[0]
     return paths, findings
 
 

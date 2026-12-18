@@ -70,12 +70,17 @@ class PythonMetrics(ast.NodeVisitor):
         if isinstance(node, ast.comprehension):
             self.branches += len(node.ifs)
         if isinstance(node, ast.Match):
-            self.branches += max(0, len(node.cases) - 1)
+            alternatives = max(0, len(node.cases) - 1)
+            self.branches += alternatives
             self.branches += sum(case.guard is not None for case in node.cases)
-        self.depth += increment
+        # A failed child must not leave a reused visitor inside a deeper branch.
+        previous = self.depth
+        self.depth = previous + increment
         self.nesting = max(self.nesting, self.depth)
-        super().generic_visit(node)
-        self.depth -= increment
+        try:
+            super().generic_visit(node)
+        finally:
+            self.depth = previous
 
     visit_FunctionDef = record_scope_boundary
     visit_AsyncFunctionDef = record_scope_boundary
@@ -83,19 +88,30 @@ class PythonMetrics(ast.NodeVisitor):
     visit_ClassDef = record_scope_boundary
 
     def visit_If(self, node):
-        self.branches += 1
-        self.depth += 1
+        # Python places both elif and an explicit nested if in orelse.
+        # Only an arm at the same indentation belongs to this chain.
+        previous = self.depth
+        self.depth = previous + 1
         self.nesting = max(self.nesting, self.depth)
-        self.visit(node.test)
-        for child in node.body:
-            self.visit(child)
-        self.depth -= 1
-        for child in node.orelse:
-            sibling = isinstance(child, ast.If)
-            self.depth += int(not sibling)
-            self.visit(child)
-            self.depth -= int(not sibling)
-
+        try:
+            while True:
+                self.branches += 1
+                self.visit(node.test)
+                for child in node.body:
+                    self.visit(child)
+                if not node.orelse:
+                    break
+                first = node.orelse[0]
+                chained = all((len(node.orelse) == 1,
+                               isinstance(first, ast.If),
+                               first.col_offset == node.col_offset))
+                if not chained:
+                    break
+                node = first
+            for child in node.orelse:
+                self.visit(child)
+        finally:
+            self.depth = previous
 
 
 class BindingReads(ast.NodeVisitor):
@@ -131,11 +147,12 @@ class BindingReads(ast.NodeVisitor):
     visit_Lambda = record_scope_boundary
     visit_ClassDef = record_scope_boundary
 
-    def visit_Name(self, node):
-        if isinstance(node.ctx, ast.Load) and node.id not in self.shadowed:
-            self.loaded.add(node.id)
-
-    def visit_ListComp(self, node):
+    def visit_scoped_read(self, node):
+        if isinstance(node, ast.Name):
+            loaded = isinstance(node.ctx, ast.Load)
+            if all((loaded, node.id not in self.shadowed)):
+                self.loaded.add(node.id)
+            return
         previous = self.shadowed
         for generator in node.generators:
             self.visit(generator.iter)
@@ -143,14 +160,18 @@ class BindingReads(ast.NodeVisitor):
             self.shadowed = self.shadowed | bound
             for condition in generator.ifs:
                 self.visit(condition)
-        values = [node.elt] if hasattr(node, 'elt') else [node.key, node.value]
-        for value in values:
-            self.visit(value)
+        if isinstance(node, ast.DictComp):
+            self.visit(node.key)
+            self.visit(node.value)
+        else:
+            self.visit(node.elt)
         self.shadowed = previous
 
-    visit_SetComp = visit_ListComp
-    visit_DictComp = visit_ListComp
-    visit_GeneratorExp = visit_ListComp
+    visit_Name = visit_scoped_read
+    visit_ListComp = visit_scoped_read
+    visit_SetComp = visit_scoped_read
+    visit_DictComp = visit_scoped_read
+    visit_GeneratorExp = visit_scoped_read
 
 
 class PythonFacts(ast.NodeVisitor):
@@ -181,13 +202,29 @@ class PythonFacts(ast.NodeVisitor):
         self.visit(tree)
 
     def generic_visit(self, node):
+        if isinstance(node, ast.ClassDef):
+            self.facts["classes"].append({"symbol": self.prefix, "line": node.lineno})
+        assertion = isinstance(node, ast.Assert)
+        if isinstance(node, ast.Call):
+            call = ast.unparse(node.func)
+            if call.startswith("self."):
+                call = self.prefix.rsplit(".", 1)[0] + call[4:]
+            self.facts["calls"].append(call)
+            assertion = getattr(node.func, 'attr', '').startswith("assert")
+        if assertion:
+            expression = ast.dump(node, include_attributes=False)
+            self.facts["assertions"].append(
+                assertion_record(self.path, self.prefix, node.lineno, expression)
+            )
+        # Scan only the direct statement list. Nested scopes have their own terminators.
+        terminators = (ast.Return, ast.Raise, ast.Break, ast.Continue)
         body = getattr(node, "body", None)
         if isinstance(body, list):
             terminal = False
             for statement in body:
                 if terminal:
                     self.facts["dead_lines"].append(statement.lineno)
-                terminal |= isinstance(statement, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+                terminal |= isinstance(statement, terminators)
         super().generic_visit(node)
 
     def visit(self, node):
@@ -207,9 +244,15 @@ class PythonFacts(ast.NodeVisitor):
                         "physical_lines": literal.end_lineno - literal.lineno + 1,
                     }
                 )
-        result = super().visit(node)
-        self.prefix = previous
-        return result
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            module = getattr(node, "module", "") or ""
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".")[0]
+                self.facts["imports"][name] = (module + "." + alias.name).strip(".")
+        try:
+            return super().visit(node)
+        finally:
+            self.prefix = previous
 
     def visit_FunctionDef(self, node):
         metrics = PythonMetrics(node, self.lines)
@@ -230,35 +273,3 @@ class PythonFacts(ast.NodeVisitor):
 
     visit_AsyncFunctionDef = visit_FunctionDef
     visit_Lambda = visit_FunctionDef
-
-    def visit_ClassDef(self, node):
-        self.facts["classes"].append({"symbol": self.prefix, "line": node.lineno})
-        self.generic_visit(node)
-
-    def visit_Import(self, node):
-        module = getattr(node, "module", "") or ""
-        for alias in node.names:
-            name = alias.asname or alias.name.split(".")[0]
-            self.facts["imports"][name] = (module + "." + alias.name).strip(".")
-        self.generic_visit(node)
-
-    visit_ImportFrom = visit_Import
-
-    def visit_Assert(self, node):
-        expression = ast.dump(node, include_attributes=False)
-        self.facts["assertions"].append(
-            assertion_record(self.path, self.prefix, node.lineno, expression)
-        )
-        self.generic_visit(node)
-
-    def visit_Call(self, node):
-        call = ast.unparse(node.func)
-        if call.startswith("self."):
-            call = self.prefix.rsplit(".", 1)[0] + call[4:]
-        self.facts["calls"].append(call)
-        if isinstance(node.func, ast.Attribute) and node.func.attr.startswith("assert"):
-            expression = ast.dump(node, include_attributes=False)
-            self.facts["assertions"].append(
-                assertion_record(self.path, self.prefix, node.lineno, expression)
-            )
-        self.generic_visit(node)

@@ -15,34 +15,51 @@ BASELINE_RULES = {'REQ-10', 'REQ-11', 'REQ-33', 'REQ-34'}
 
 
 def resolve_semantics(snapshot, identifier, findings, events, phase, reuse=False):
+    index = evidence_index(events, identifier, phase, reuse)
     unresolved, resolved = [], []
+    configurations = [item["id"] for item in snapshot["configuration"]["configurations"]]
     for finding in findings:
         eligible = finding["status"] == "unverified" and finding["rule_id"] in SEMANTIC_RULES
         eligible &= finding.get("request_type", "semantic") == "semantic"
         if not eligible:
             unresolved.append(finding)
             continue
-        configs = [item["id"] for item in snapshot["configuration"]["configurations"]]
-        configs = configs[:1] if finding["rule_id"] in INDEPENDENT_OF_CONFIG else configs
-        passed, result = semantic_resolution(configs, identifier, finding, events, phase, reuse)
+        configs = configurations[:1] if finding["rule_id"] in INDEPENDENT_OF_CONFIG else configurations
+        passed, result = semantic_resolution(configs, finding, index, phase, reuse)
         (resolved if passed else unresolved).append(result)
     return unresolved, resolved
 
 
-def semantic_resolution(configurations, identifier, finding, events, phase, reuse):
-    criteria = {
-        "snapshot_id": (identifier,),
-        "artifact.path": (finding["path"],),
-        "artifact.locator": (finding["locator"],),
-        "phase": (phase, "baseline") if reuse else (phase,),
-    }
-    records = [
-        latest(events, "semantic_evidence", {**criteria, "configuration_id": (config,)},
-               {"rule_ids": finding["rule_id"]})
-        for config in configurations
-    ]
-    statuses = [r["status"] if r is not None else "unverified" for r in records]
+def evidence_index(events, identifier, phase, reuse):
+    index = {}
+    phases = (phase, "baseline") if reuse else (phase,)
+    for event in events:
+        if event["kind"] != "semantic_evidence":
+            continue
+        entry = event["payload"]
+        if (entry["snapshot_id"] != identifier or entry["phase"] not in phases):
+            continue
+        artifact = entry["artifact"]
+        for rule in entry["rule_ids"]:
+            key = (rule, artifact["path"], artifact["locator"])
+            index.setdefault(key, {})[entry["configuration_id"]] = entry
+    return index
+
+
+def semantic_resolution(configurations, finding, index, phase, reuse):
+    key = finding["rule_id"], finding["path"], finding["locator"]
+    by_config = index.get(key, {})
     priority = {"conflict": 0, "fail": 1, "unverified": 2, "pass": 3}
+    statuses = set()
+    producers = []
+    for config in configurations:
+        record = by_config.get(config)
+        if record is None:
+            statuses.add("unverified")
+            continue
+        statuses.add(record["status"])
+        if record["status"] == "pass":
+            producers.append(record["producer"]["session_id"])
     status = min(statuses, key=priority.get, default="unverified")
     result = {
         **finding,
@@ -55,7 +72,7 @@ def semantic_resolution(configurations, identifier, finding, events, phase, reus
         result.update(
             evidence_kind="agent-attested",
             reuse_reason="Exact baseline/candidate snapshot equality" if reuse else None,
-            producer_ids=[r["producer"]["session_id"] for r in records],
+            producer_ids=producers,
         )
     return status == "pass", result
 
@@ -200,7 +217,18 @@ def validate_reference(reference, snapshot, identifier, source_field="sha256"):
         )
 
 
-def validate_semantic(value, snapshot, identifier, findings):
+def review_keys(snapshot, identifier, findings, baseline):
+    phase = 'candidate' if baseline else 'baseline'
+    requests, _ = resolve_semantics(snapshot, identifier, findings, [], phase)
+    available = {}
+    for item in requests:
+        if item.get('request_type') == 'semantic':
+            key = (item['rule_id'], item['path'], item['locator'])
+            available.setdefault(key, set()).update(item['configuration_ids'])
+    return available
+
+
+def validate_semantic(value, snapshot, identifier, available):
     require(value['status'] in {'pass', 'fail', 'unverified', 'conflict'},
             'Invalid semantic status')
     require(nonempty_string(value['rationale']), 'Missing rationale')
@@ -216,15 +244,14 @@ def validate_semantic(value, snapshot, identifier, findings):
     require(value['evidence'], 'Provide actual supporting evidence')
     for reference in value['evidence']:
         validate_reference(reference, snapshot, identifier)
-    requests, _ = resolve_semantics(snapshot, identifier, findings, [], value['phase'])
-    available = {(item['rule_id'], item['path'], item['locator'], config)
-                 for item in requests if item.get('request_type') == 'semantic'
-                 for config in item['configuration_ids']}
     for rule in value['rule_ids']:
         require(rule in SEMANTIC_RULES,
                 'This rule requires measurements or capability evidence')
-        require((rule, value['artifact']['path'], value['artifact']['locator'],
-                 value['configuration_id']) in available,
+        path = value['artifact']['path']
+        locator = value['artifact']['locator']
+        key = (rule, path, locator)
+        configurations = available.get(key, ())
+        require(value['configuration_id'] in configurations,
                 f'No semantic duty at this artifact/locator: {rule}')
 
 
@@ -267,7 +294,7 @@ def validate_test(value, snapshot, stats):
     require(not rust or nonempty_string(runner), "Rust execution requires actual toolchain/runner evidence")
 
 
-def validate_event(value, snapshot, identifier, findings, stats, baseline):
+def validate_event(value, snapshot, identifier, available, stats, baseline):
     fields = dict(version=int, kind=str, snapshot_id=str, configuration_id=str, phase=str, producer=dict)
     payloads = {
         "semantic_evidence": dict(rule_ids=list, artifact=dict, status=str, rationale=str, evidence=list),
@@ -292,7 +319,7 @@ def validate_event(value, snapshot, identifier, findings, stats, baseline):
         require("REQ-35" not in value["rule_ids"] or
                 (baseline is not None and baseline["snapshot_id"] != identifier),
                 "Cleanup review requires a changed frozen baseline")
-        validate_semantic(value, snapshot, identifier, findings)
+        validate_semantic(value, snapshot, identifier, available)
     else:
         validate_test(value, snapshot, stats)
     return value
