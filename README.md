@@ -1,8 +1,37 @@
-# Run Build Quality and Cleanup
+# Build Quality and Cleanup
 
-Run after passing build tests and before final verification.
-Read [agent duties and gates](AGENTS.md) and [the contract](REQUIREMENTS.md).
-For evidence follow [protocol](PROTOCOL.md).
+Audit build quality in Python and Rust projects to find cleanup work and record evidence before final verification.
+
+**Who it helps**
+
+Developers reviewing a build after its tests pass.
+
+## Why it matters
+
+Passing tests can leave cleanup issues outside the test suite.
+
+A saved audit ties each finding to the files included in the review.
+
+## Quick start
+
+Start with passing tests and a defined project scope.
+
+1. Read [the requirements](REQUIREMENTS.md).
+2. Adapt [the scope file](scope.example.json) and run the audit command below.
+
+**Expected result**
+
+You get a saved review for the selected project scope.
+
+## Limits
+
+Run final verification after cleanup. The audit covers only the declared scope.
+
+## Help
+
+Use the [protocol](PROTOCOL.md) to check the evidence.
+
+Read [agent duties and gates](AGENTS.md) before running the audit.
 
 ## Start BUILD cleanup
 
