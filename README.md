@@ -16,7 +16,7 @@ A saved audit ties each finding to the files included in the review.
 
 Start with passing tests and a defined project scope.
 
-1. Read [the requirements](REQUIREMENTS.md).
+1. Read [the requirements](REQUIREMENTS.md) and [agent duties](AGENTS.md).
 2. Adapt [the scope file](scope.example.json) and run the audit command below.
 
 **Expected result**
@@ -25,13 +25,7 @@ You get a saved review for the selected project scope.
 
 ## Limits
 
-Run final verification after cleanup. The audit covers only the declared scope.
-
-## Help
-
-Use the [protocol](PROTOCOL.md) to check the evidence.
-
-Read [agent duties and gates](AGENTS.md) before running the audit.
+Check the evidence against the [protocol](PROTOCOL.md). Run final verification after cleanup. The audit covers only the declared scope.
 
 ## Start BUILD cleanup
 
