@@ -17,7 +17,7 @@ Require explicit verification, compliance_status=pass and cleanup_succeeded=true
 
 ## Review and report
 
-Run [CLI tests](tests/test_cli.py) in isolated scratch. Run project tests separately. Never execute or repair inspected code through audit commands.
+Run project tests separately. Never execute or repair inspected code through audit commands.
 Review every file and complete manifest. Submit actual provenance for all requested rules.
 Preserve required callbacks, substantive boundaries and approved class policy. Report uncertainty and conflicts honestly.
 Show the actual dashboard inline. Retain ledger and summary. Separate fixtures from owner results.

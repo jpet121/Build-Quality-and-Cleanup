@@ -105,15 +105,3 @@ Recover into a fresh directory:
 Start another run when its original baseline never completed.
 Install Python 3.14 and [pinned dependencies](requirements.txt) in an external virtual environment when relocating.
 Defer compiler installation until actual Rust tests.
-
-## Validate installation
-
-```powershell
-& $python -B -m unittest discover -s tests -v
-```
-
-## Navigate responsibilities
-
-Use audit.py for commands, common.py for policy, scope.py for identities and storage.py for ledger recovery.
-Trace checks from engine.py through code_checks.py, python_syntax.py, rust_checks.py, text_checks.py and repo_checks.py.
-Check protection and totals in contracts.py. Check testimony and baseline coverage in evidence.py.
