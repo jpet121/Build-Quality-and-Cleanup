@@ -1,265 +1,233 @@
-import argparse
-from operator import itemgetter
-import json
-from pathlib import Path
+"""Audit a project without running it. Record actual external checks and verify their currency."""
 import sys
+sys.dont_write_bytecode=True
+import argparse
+from collections import Counter
+from pathlib import Path
 import uuid
-
-sys.dont_write_bytecode = True
-
-from common import digest, inside, issue, require, strict_json
+from common import canonical,strict_json,require,direct,gap
 from engine import assess
-from evidence import baseline_pending, evaluate, review_keys, validate_event
-from scope import validate_plan
-from storage import (
-    original_contract,
-    overall_status,
-    append_event,
-    guard,
-    latest,
-    load_events,
-    original_baseline,
-    read_run,
-    summarize,
-)
+from contracts import compare_snapshots,measure_groups,preserve_contracts,preserved_sources
+from evidence import validate_batch,evaluate
+from storage import append_event,read_run,guard,original_contract,original_baseline,render_summary,recover,outside
+import views
 
 
-def start_run(arguments):
-    root = Path(arguments.project).resolve()
-    plan = validate_plan(strict_json(Path(arguments.scope).read_text(encoding="utf-8")), root)
-    runs = Path(arguments.runs_dir).resolve()
-    require(not inside(runs, root), "Run output must be outside the inspected project")
-    require(
-        not any(inside(runs, item["path"]) for item in plan["readable_external"]),
-        "Run output intersects protected readable content",
-    )
-    snapshot, identifier, findings, stats = assess(root, arguments.mode, plan)
-    destination = runs / ("run-" + uuid.uuid4().hex[:16])
-    destination.mkdir(parents=True, exist_ok=False)
-    ledger = destination / "run.jsonl"
-    with guard(ledger):
-        events = []
-        append_event(
-            ledger,
-            events,
-            "plan",
-            {
-                "project": str(root),
-                "mode": arguments.mode,
-                "plan": plan,
-            },
-        )
-        append_event(ledger, events, "snapshot", {"id": identifier, "value": snapshot})
-        append_event(
-            ledger,
-            events,
-            "assessment",
-            {"snapshot_id": identifier, "findings": findings, "stats": stats},
-        )
-        pending, resolved = evaluate(snapshot, identifier, findings, stats, events, None)
-        return summarize(ledger, identifier, pending, stats, resolved)
+def summary_view(result):
+    out={k:v for k,v in result.items() if k not in ('findings','resolved_findings','evidence_requests')}
+    stats={k:v for k,v in out['stats'].items() if not isinstance(v,list)}
+    return dict(out,stats=stats,request_count=len(result['evidence_requests']),finding_count=len(result['findings']))
 
 
-def record_evidence(arguments):
-    ledger, _, _, _ = read_run(arguments.run)
-    value = strict_json(sys.stdin.read())
-    values = value if type(value) is list else [value]
-    require(values, "Empty evidence batch")
-    with guard(ledger):
-        events, _ = load_events(ledger)
-        _, snapshot, identifier, findings, stats = inspect_run(events)
-        baseline = original_baseline(events)
-        original = original_contract(events)["snapshot_id"]
-        require(
-            baseline is not None or identifier == original,
-            "Stale original baseline; complete evidence before repairs",
-        )
-        available = review_keys(snapshot, identifier, findings, baseline)
-        for value in values:
-            validate_event(value, snapshot, identifier, available, stats, baseline)
-        for value in values:
-            append_event(ledger, events, value['kind'], value)
-        if baseline is None and not baseline_pending(snapshot, identifier, findings, stats, events):
-            append_event(ledger, events, 'baseline', {'snapshot_id': identifier, 'assertions': stats['assertions'],
-                                                    'debug_records': stats['debug_records']})
-            baseline = original_baseline(events)
-        pending, resolved = evaluate(snapshot, identifier, findings, stats, events, baseline)
-        if overall_status(pending) == "pass":
-            pending.append(issue('REQ-30', '@project', 'verification required', 'explicit verify completion',
-                                 'Run verify to issue the current completion decision', status="unverified"))
-        return summarize(
-            ledger,
-            identifier,
-            pending,
-            stats,
-            resolved,
-            accepted={"kind": value["kind"], "count": len(values), "evidence_kind": "agent-supplied"},
-        )
-
-
-def verify_run(arguments):
-    if arguments.recover_to:
-        return recover_run(arguments)
-    ledger, _, _, _ = read_run(arguments.run)
-    with guard(ledger):
-        events, _ = load_events(ledger)
-        _, snapshot, identifier, findings, stats = inspect_run(events)
-        append_event(ledger, events, "snapshot", {"id": identifier, "value": snapshot})
-        baseline = original_baseline(events)
-        pending, resolved = evaluate(snapshot, identifier, findings, stats, events, baseline)
-        append_event(
-            ledger,
-            events,
-            "assessment",
-            {"snapshot_id": identifier, "findings": pending, "stats": stats},
-        )
-        code, result = summarize(ledger, identifier, pending, stats, resolved)
-        if code == 0:
-            append_event(
-                ledger,
-                events,
-                "completion",
-                {
-                    "snapshot_id": identifier,
-                    "status": "pass",
-                    "cleanup_succeeded": result["cleanup_succeeded"],
-                },
-            )
-        return code, result
-
-
-def recover_run(arguments):
-    original, _, _, _ = read_run(arguments.run, partial=True)
-    destination = Path(arguments.recover_to).resolve()
-    with guard(original):
-        raw = original.read_bytes()
-        events, prefix = load_events(original, partial=True)
-        baseline = original_baseline(events)
-        require(baseline is not None, 'Recovery needs a complete original baseline, never repaired-source recapture')
-        proof = next(item['payload'] for item in baseline['origin_events']
-                     if item['kind'] == 'assessment' and item['payload']['snapshot_id'] == baseline['snapshot_id'])
-        require(not baseline_pending(baseline['snapshot'], baseline['snapshot_id'], proof['findings'],
-                                     proof['stats'], baseline['origin_events']), 'Original baseline evidence is incomplete')
-        plan, snapshot, identifier, findings, stats = inspect_run(events)
-        require(not inside(destination, plan['project']), 'Recovery output must be outside the project')
-        require(not destination.exists(), 'Choose a fresh recovery directory')
-        require(original.read_bytes() == raw, 'Recovery parent changed while reading')
-        destination.mkdir(parents=True, exist_ok=False)
-        ledger = destination / 'run.jsonl'
-        with guard(ledger):
-            recovered = []
-            append_event(ledger, recovered, 'plan', plan)
-            append_event(ledger, recovered, 'recovery', {
-                'parent': str(original), 'full_sha256': digest(raw), 'prefix_length': prefix,
-                'prefix_sha256': digest(raw[:prefix]), 'baseline_event_hash': baseline['event_hash'],
-            })
-            append_event(ledger, recovered, 'snapshot', {'id': identifier, 'value': snapshot})
-            pending, resolved = evaluate(snapshot, identifier, findings, stats, recovered, baseline)
-            append_event(ledger, recovered, 'assessment', {'snapshot_id': identifier, 'findings': pending, 'stats': stats})
-            code, result = summarize(ledger, identifier, pending, stats, resolved)
-            result["recovered_from"] = str(original)
-            return code, result
-
-
-def response_view(result, summary):
-    """Project a completed result without changing evidence, gates or ledger contents."""
-    view = result.copy()
-    requests = view.pop("evidence_requests")
+def response_view(result,summary):
     if summary:
-        view["view"] = "summary-v1"
-        view["request_count"] = len(requests)
-        view["finding_count"] = len(view.pop("findings"))
-        view.pop("resolved_findings")
-        counts = {}
-        stats = view["stats"].copy()
-        for key, value in view["stats"].items():
-            if isinstance(value, list):
-                counts[key] = len(stats.pop(key))
-        return dict(view, stats=stats, detail_counts=counts)
-    # A single ambiguous identifier makes ID-based selection unsafe.
-    ids = list(map(itemgetter("finding_id"), result["findings"] + result.get("resolved_findings", [])))
-
-    if len(ids) != len(set(ids)):
+        return summary_view(result)
+    keys=[row['finding_id'] for row in result['findings']]
+    if len(set(keys))!=len(keys):
         return result
-    view.update(view="compact-v1", evidence_request_ids=list(map(itemgetter("finding_id"), requests)))
-    pool = {}
-    for name in ("findings", "resolved_findings"):
-        view[name] = [pack_finding(item, pool) for item in result[name]]
-    view["manifests"] = list(map(itemgetter(1), pool.values()))
-    return view
+    pool={}
+    manifests=[]
+    output=dict(result,view='compact-v1',manifests=manifests)
+    output['evidence_request_ids']=[item['finding_id'] for item in output.pop('evidence_requests')]
+    for section in ('findings','resolved_findings'):
+        output[section]=[compress(row,pool,manifests) for row in result[section]]
+    return output
 
 
-def pack_finding(item, pool):
-    """Keep ordered per-rule selections. Scope each shared item to its source path."""
-    observed = item["observed"]
-    field = None
-    if isinstance(observed, dict):
-        for key in ("callables", "passages"):
-            if key in observed:
-                field = key
+def is_manifest(values):
+    return isinstance(values,list) and values and all(isinstance(x,dict) for x in values)
+
+
+def manifest_values(obj):
+    field=None
+    values=obj
+    if isinstance(obj,dict):
+        for field,values in obj.items():
+            if isinstance(values,list) and values and isinstance(values[0],dict):
                 break
-        observed = observed.get(field)
-    if not isinstance(observed, list):
-        return item
+        else:
+            return None,None
+        if not field:
+            return None,None
+    if not is_manifest(values):
+        return None,None
+    return field,values
 
-    refs = []
-    for entry in observed:
-        key = (item["path"], json.dumps(entry, sort_keys=True, ensure_ascii=False))
-        index, _ = pool.setdefault(key, (len(pool), entry))
-        refs.append(index)
-    packed = dict(item, manifest_field=field, manifest_refs=refs)
-    if field is None:
-        del packed["observed"]
+
+def compress(row,pool,manifests):
+    obj=row['observed']
+    field,values=manifest_values(obj)
+    if values is None:
+        return row
+    indexes=[]
+    for item in values:
+        key=canonical(item)
+        if key not in pool:
+            pool[key]=len(manifests)
+            manifests.append(item)
+        indexes.append(pool[key])
+    out=dict(row,manifest_refs=indexes,manifest_field=field)
+    if field:
+        out['observed']={k:v for k,v in obj.items() if k!=field}
     else:
-        packed["observed"] = item["observed"].copy()
-        del packed["observed"][field]
-    return packed
+        del out['observed']
+    return out
+
+
+def outcome(rows):
+    states={v['status'] for v in rows}
+    if states & {'unverified','conflict'}:
+        return 'unverified'
+    return 'fail' if 'fail' in states else 'pass'
+
+
+def rule_inventory(pending,done):
+    counts=Counter(row['rule_id'] for row in done)
+    rules={f'REQ-{n:02}':[] for n in range(1,36)}
+    for row in pending:
+        if row['rule_id'] in rules:
+            rules[row['rule_id']].append(row)
+    return {rule:dict(status=outcome(rows),pending=len(rows),resolved=counts[rule])
+            for rule,rows in rules.items()}
+
+
+def cleanup_result(stats,status,verified,baseline):
+    cleanup=stats['cleanup']['status']
+    clean=verified and status=='pass' and cleanup=='eligible' and baseline is not None
+    if cleanup=='eligible':
+        cleanup='reduced' if clean else 'review_pending'
+    return cleanup,clean
+
+
+def report(path,key,stats,pending,done,baseline,verified):
+    compliance=outcome(r for r in pending if r['rule_id']!='REQ-35')
+    status=outcome(pending)
+    cleanup,clean=cleanup_result(stats,status,verified,baseline)
+    return dict(snapshot_id=key,ledger=str(path),stats=stats,findings=pending,resolved_findings=done,
+                evidence_requests=[v for v in pending if v['status']=='unverified'],resolved_evidence=len(done),
+                rule_inventory=rule_inventory(pending,done),compliance_status=compliance,status=status,cleanup_status=cleanup,
+                cleanup_succeeded=clean,baseline_frozen=bool(baseline),
+                baseline_snapshot_id=baseline['snapshot_id'] if baseline else None)
+
+
+def begin(a):
+    root=direct(a.project)
+    plan=strict_json(a.scope.read_bytes())
+    config=dict(project=str(root),mode=a.mode,plan=plan)
+    data=assess(root,a.mode,plan)
+    dest=direct(a.runs_dir)/('run-'+uuid.uuid4().hex)
+    outside(dest,config)
+    dest.mkdir(parents=True)
+    ledger=dest/'run.jsonl'
+    with guard(ledger):
+        events=[]
+        append_event(ledger,events,'plan',config)
+        snap,key,findings,stats=data
+        append_event(ledger,events,'snapshot',dict(id=key,value=snap))
+        append_event(ledger,events,'assessment',dict(snapshot_id=key,findings=findings,stats=stats))
+        return summarize(ledger,events,data,None,False)
+
+
+def summarize(path,events,data,base,verify):
+    snap,key,findings,stats=data
+    pending,done,_=evaluate(snap,key,findings,stats,events,base)
+    stats['size_profile']=measure_groups(snap)
+    original=base or original_contract(events)
+    pending.extend(preserved_sources(snap,original['snapshot']))
+    if not base:
+        pending.append(gap(30,'@project','Freeze original passing tests and contract reviews before repair'))
+        stats['cleanup']=dict(status='awaiting_baseline',changed=False)
+    else:
+        comparison=compare_snapshots(base['snapshot'],snap)
+        comparison.update(changed=key!=base['snapshot_id'],baseline_snapshot_id=base['snapshot_id'])
+        stats['cleanup']=comparison
+    if original['snapshot_id']!=key:
+        preserve_contracts(stats,original,pending)
+    result=report(path,key,stats,pending,done,base,verify)
+    if verify:
+        append_event(path,events,'snapshot',dict(id=key,value=snap))
+        append_event(path,events,'assessment',dict(snapshot_id=key,findings=pending,stats=stats))
+    render_summary(path,result)
+    if verify and result['status']=='pass':
+        append_event(path,events,'completion',dict(snapshot_id=key,status='pass',cleanup_succeeded=result['cleanup_succeeded']))
+    return result
+
+
+def record(path,events,data,base):
+    snap,key,findings,stats=data
+    require(base or original_contract(events)['snapshot_id']==key,'Stale original snapshot')
+    values=strict_json(sys.stdin.buffer.read())
+    batch=values if isinstance(values,list) else [values]
+    validate_batch(batch,snap,key,findings,stats,base)
+    for value in batch:
+        append_event(path,events,value['kind'],value)
+    if not base and evaluate(snap,key,findings,stats,events,None)[2]:
+        append_event(path,events,'baseline',dict(snapshot_id=key,assertions=stats['assertions'],
+                                                debug_records=stats['debug_records']))
+        base=original_baseline(events)
+    result=summarize(path,events,data,base,False)
+    result['accepted']=dict(kind=batch[-1]['kind'],count=len(batch),evidence_kind='agent-supplied')
+    return result
+
+
+def execute(a):
+    views.profiles(Path(__file__).resolve().with_name('profiles'))
+    if a.command=='audit':
+        return begin(a)
+    child=getattr(a,'recover_to',None)
+    path=recover(a.run,child) if child else read_run(a.run)[0]
+    with guard(path):
+        path,events,_,plan=read_run(path)
+        baseline=original_baseline(events)
+        data=assess(Path(plan['project']),plan['mode'],plan['plan'])
+        if a.command=='record':
+            return record(path,events,data,baseline)
+        result=summarize(path,events,data,baseline,True)
+        if child:
+            result['recovered_from']=str(a.run.resolve())
+        return result
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self,message):
+        raise ValueError(message)
+
+
+def arguments():
+    parser=Parser(description=__doc__)
+    subs=parser.add_subparsers(dest='command',required=True)
+    for action in ('audit','verify','record'):
+        p=subs.add_parser(action)
+        formats=p.add_mutually_exclusive_group()
+        for opt in ('summary','compact','packed'):
+            formats.add_argument('--'+opt,action='store_true')
+        if action=='audit':
+            for flag in ('project','scope','runs-dir'):
+                p.add_argument('--'+flag,required=True,type=Path)
+            p.add_argument('--mode',required=True,choices=('python','rust','mixed'))
+        else:
+            p.add_argument('--run',required=True,type=Path)
+        if action=='verify':
+            p.add_argument('--recover-to',type=Path)
+    return parser.parse_args()
 
 
 def main():
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stdin.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(exit_on_error=False)
-    commands = parser.add_subparsers(dest="command", required=True)
-    audit = commands.add_parser("audit", exit_on_error=False)
-    audit.add_argument("--project", required=True)
-    audit.add_argument("--mode", choices=("python", "rust", "mixed"), required=True)
-    audit.add_argument("--scope", required=True)
-    audit.add_argument("--runs-dir", required=True)
-    record = commands.add_parser("record", exit_on_error=False)
-    record.add_argument("--run", required=True)
-    verify = commands.add_parser("verify", exit_on_error=False)
-    verify.add_argument("--run", required=True)
-    verify.add_argument("--recover-to")
-    for command in (audit, record, verify):
-        views = command.add_mutually_exclusive_group()
-        views.add_argument("--packed", action="store_true", help="Share columns and use response-local request rows")
-        views.add_argument("--compact", action="store_true", help="Share manifests and return request IDs")
-        views.add_argument("--summary", action="store_true", help="Show gates and counts without review details")
     try:
-        arguments = parser.parse_args()
-        code, result = {"audit": start_run, "record": record_evidence, "verify": verify_run}[
-            arguments.command
-        ](arguments)
-        if arguments.packed or arguments.compact or arguments.summary:
-            result = response_view(result, arguments.summary)
-            if arguments.packed:
-                from views import pack
-                result = pack(result)
-            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
-        else:
-            print(json.dumps(result, ensure_ascii=False))
-        return code
-    except (ValueError, argparse.ArgumentError, OSError, KeyError, TypeError) as error:
-        print(json.dumps({"error": str(error)}))
-        return 3
+        args=arguments()
+        result=execute(args)
+        code={'pass':0,'fail':1,'unverified':2}[result['status']]
+        if args.summary or args.compact or args.packed:
+            result=response_view(result,args.summary)
+        if args.packed:
+            result=views.pack(result)
+        raw=canonical(result)
+    except (OSError,KeyError,IndexError,AttributeError,ValueError,TypeError,StopIteration,OverflowError,RecursionError) as exc:
+        raw=canonical(dict(error=str(exc) or 'Incomplete ledger'))
+        code=3
+    sys.stdout.buffer.write(raw+b'\n')
+    return code
 
 
-def inspect_run(events):
-    plan = latest(events, "plan")
-    require(plan is not None, "Ledger has no plan")
-    return plan, *assess(plan["project"], plan["mode"], plan["plan"])
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())
+if __name__=='__main__':
+    sys.exit(main())

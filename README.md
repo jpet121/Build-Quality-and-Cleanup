@@ -1,115 +1,66 @@
 # Build Quality and Cleanup
 
-Audit build quality in Python and Rust projects to find cleanup work and record evidence before final verification.
+Audit Python and Rust projects and check cleanup claims against a saved baseline.
 
-**Who it helps**
+Run the working project's tests first. Read [agent duties](AGENTS.md) and [requirements](REQUIREMENTS.md).
+Keep this tool, its environment, scope and results outside the inspected project.
+Use Git and Python 3.13 or 3.14. Create a virtual environment and activate it.
 
-Developers reviewing a build after its tests pass.
-
-## Why it matters
-
-Passing tests can leave cleanup issues outside the test suite.
-
-A saved audit ties each finding to the files included in the review.
-
-## Quick start
-
-Use this folder on its own with any supported project. Install Python 3.14 and follow the [setup instructions](#set-up-and-run-the-audit) below.
-
-Start with passing tests and a defined project scope.
-
-1. Read [the requirements](REQUIREMENTS.md) and [agent duties](AGENTS.md).
-2. Adapt [the scope file](scope.example.json) and run the audit command below.
-
-**Expected result**
-
-You get a saved review for the selected project scope.
-
-## Limits
-
-Check the evidence against the [protocol](PROTOCOL.md). Run final verification after cleanup. The audit covers only the declared scope.
-
-## Set up and run the audit
-
-Open PowerShell in the extracted folder. Create a virtual environment here, outside the project you are auditing. Replace the example project, scope and results paths with your own.
-
-```powershell
-python -m venv .venv
-$python = '.\.venv\Scripts\python.exe'
-& $python -m pip install --only-binary=:all: -r requirements.txt
-& $python -B views.py profiles --profiles
-& $python -B audit.py --help
-& $python -B audit.py audit --compact --project 'C:\project' --mode python --scope 'C:\scope.json' --runs-dir 'C:\audit-runs'
+```sh
+python -m pip install --only-binary=:all: -r requirements.txt
 ```
 
-On Linux, use `python3.14 -m venv .venv`, then run the same pip and audit commands with `.venv/bin/python` in place of `& $python` and local paths.
+Check the measurement profiles and run the tests.
 
-Use `python`, `rust` or `mixed`. Edit [scope](scope.example.json) outside the target. Keep keys, nesting and true provenance.
-Store runs outside target and protected paths. Elsewhere use absolute `audit.py`.
-If a directory scan fails, restore access and rerun.
-
-## Declare scope values
-
-Use relative paths/globs; supply absolute file paths for `readable_external`.
-Declare entrypoint `kind` as `executable`, `library`, `test`, or `resource`; list configuration IDs in `configs`.
-Supply configurations with unique `id`, `facts`, and `tests`.
-Allow string facts `python_version`, `rust_edition`, `target`, `platform`; use distinct string-array `features`.
-Supply tests with unique `id`, exact string-array `argv`, and relative `cwd`.
-Supply `protected` entries with `path`, nonempty `provenance`, and `kind` of `external` or `history`.
-Supply `readable_external` entries with absolute `path` and nonempty `provenance`; preserve original locations.
-Supply `embedded_prose` entries with `path`, inclusive integer `start_line`/`end_line`, and `role` of `prompt` or `documentation`.
-Select `markdown-reference`, `file-hardlink`, or both in `pointer_forms`.
-
-## Complete the agent loop
-
-Inspect findings. Execute declared tests separately. Record actual transcripts and file reviews per configuration.
-Confirm `baseline_frozen` before repairs. Preserve assertions, protected sources and behavior.
-Verify, rerun tests, submit candidate evidence and verify again. Hand off the snapshot, ledger, exclusions and contracts only after success.
-
-Set `$run` to the issued ledger path:
-
-```powershell
-$run = 'C:\audit-runs\RUN\run.jsonl'
-Get-Content -Raw 'C:\evidence.json' | & $python -B audit.py record --compact --run $run
-& $python -B audit.py verify --summary --run $run
+```sh
+python -B views.py profiles --profiles
+python -B -m unittest discover -s tests -v
 ```
 
-Inspect `compliance_status`, `cleanup_status`, category deltas, `run.jsonl`, and bounded `SUMMARY.md`.
-Check [completion gates](AGENTS.md) before handoff.
+## Freeze the starting point
 
-## Choose one output format
+Adapt [the scope](scope.example.json) to your project. Include every maintained path, protected record,
+entrypoint, configuration and test. Declare standalone tests as tests. Choose python, rust or mixed.
+Use actual command arguments and working directories. Keep protected files in place.
 
-Choose one flag for audit, record or verify, including recovery. Omit flags for original JSON.
-Use `--summary` for gates, counts and rule status. Expect no individual findings or detailed lists.
-Use `--compact` for lossless review. Check `view` before decoding. Expect full output without a view on ambiguous finding IDs.
-Resolve `evidence_request_ids` against pending findings by `finding_id` in order.
-For each pending or resolved finding with `manifest_refs`, collect zero-based entries from `manifests` in order.
-Restore that list as `observed` for null `manifest_field`. Otherwise restore the named field inside `observed`.
-Keep indexes response-local. Inspect all required items.
-
-## Read a saved review
-
-Save UTF-8 JSON outside the target on the original operation. Use `--packed` for shared columns and zero-based request positions. Check the returned view for fallback. Keep the complete file. Run these read-only examples against packed-v1 or compact-v1 responses.
-
-```text
-python -B views.py result.json --rule REQ-01
-python -B views.py result.json --finding FINDING_ID
-python -B views.py result.json --stat assertions
-python -B views.py result.json --unpack
+```sh
+python -B audit.py audit --project PROJECT --mode python --scope SCOPE.json --runs-dir RUNS
 ```
 
-Unpack restores compact-v1. Use --pack to convert an existing compact response. A partial-v1 slice retains recorded gates and original manifest indexes as string keys. It cannot establish current verification or complete coverage.
-The [profiles](profiles/) folder contains all three measurement files. The verification command checks their SHA-256 hashes. Stop if any file is missing or changed. The source IDs in the code profile record its history. The selected class policy appears at the end of that file.
+Submit evidence, then verify the same ledger.
 
-## Recover or relocate
-
-Keep the guard file beside its ledger; preserve recovery parents unchanged.
-Recover into a fresh directory:
-
-```powershell
-& $python -B audit.py verify --run $run --recover-to 'C:\audit-runs\RECOVERY'
+```sh
+python -B audit.py record --run LEDGER
+python -B audit.py verify --run LEDGER --summary
 ```
 
-Start another run when its original baseline never completed.
-Install Python 3.14 and [pinned dependencies](requirements.txt) in an external virtual environment when relocating.
-Defer compiler installation until actual Rust tests.
+Replace LEDGER with the emitted run.jsonl path. Feed [evidence](PROTOCOL.md) to record on standard input.
+Run declared commands separately. Inspect each requested source and preserve real transcripts.
+Resolve missing information and check baseline_frozen before editing. A stale initial snapshot requires a fresh audit.
+Keep every ledger and its parents. Use SUMMARY.md for read-only orientation.
+
+## Check a change
+
+Run verify again after editing. Supply current test results and reviews for changed snapshots.
+Omit --summary for details. Use --compact or --packed for saved views. Run python views.py --help for selectors.
+Verification appends events. Exit 3 means invalid input, 2 means incomplete or conflicting evidence,
+1 means violations and 0 means the requested gate passed.
+For delivery require a fresh verify with compliance_status pass and cleanup_succeeded true.
+An unchanged project can pass verification alone. Check category bytes, lines, files and remaining findings.
+
+## Recover interrupted writes
+
+Keep the original unchanged. With a complete frozen baseline, run
+`python -B audit.py verify --run LEDGER --recover-to NEW_DIRECTORY`.
+Use a fresh destination outside the project. Continue with the returned child ledger.
+Keep the parent at its original location. The reader checks its complete hash and verified prefix.
+Expect renewed requests when earlier reviews no longer match. Without a frozen baseline,
+restore the starting project and start a new audit. Never truncate a damaged ledger.
+
+## Navigate responsibilities
+
+audit.py handles commands and results. storage.py manages locking, events and recovery.
+scope.py captures inputs. engine.py coordinates repo_checks, code_checks and text_checks.
+python_syntax and rust_checks inspect language structures. evidence.py binds testimony to requests.
+contracts.py compares the original obligations and size groups. common.py validates shared data.
+views.py reads saved results and checks the pinned profiles.

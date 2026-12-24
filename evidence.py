@@ -1,325 +1,203 @@
-from operator import itemgetter
+"""Bind review and execution records to exact scope, configuration, phase and source."""
 from datetime import datetime
 from pathlib import Path
 import re
 
-from common import checked_record, identified, issue, keys, nonempty_string, read_source, require
-from contracts import preserved_contracts, compare_snapshots, measure_groups
-from storage import latest, original_contract
+from common import gap,issue,require,shape,strings,text
 
-EVIDENCE_STATUSES = set("pass fail unverified conflict".split())
-
-SEMANTIC_RULES = {f"REQ-{n:02}" for n in (1, 2, 3, 4, 8, 9, 10, 11, 14, 16, 19, 22, 23, 24, 25, 27, 33, 34, 35)}
-INDEPENDENT_OF_CONFIG = {f"REQ-{n:02}" for n in (11, 14, 16, 19, 22, 23, 24, 25, 27, 34, 35)}
-BASELINE_RULES = {'REQ-10', 'REQ-11', 'REQ-33', 'REQ-34'}
+PER_CONFIG={f'REQ-{i:02}' for i in (1,2,3,4,8,9,10,33)}
+CONTRACT={'REQ-10','REQ-11','REQ-33','REQ-34'}
 
 
-def resolve_semantics(snapshot, identifier, findings, events, phase, reuse=False):
-    index = evidence_index(events, identifier, phase, reuse)
-    unresolved, resolved = [], []
-    configurations = [item["id"] for item in snapshot["configuration"]["configurations"]]
-    for finding in findings:
-        eligible = finding["status"] == "unverified" and finding["rule_id"] in SEMANTIC_RULES
-        eligible &= finding.get("request_type", "semantic") == "semantic"
-        if not eligible:
-            unresolved.append(finding)
-            continue
-        configs = configurations[:1] if finding["rule_id"] in INDEPENDENT_OF_CONFIG else configurations
-        passed, result = semantic_resolution(configs, finding, index, phase, reuse)
-        (resolved if passed else unresolved).append(result)
-    return unresolved, resolved
+def address(row):
+    return row['rule_id'],row['path'],row['locator']
 
 
-def evidence_index(events, identifier, phase, reuse):
-    index = {}
-    phases = (phase, "baseline") if reuse else (phase,)
+def review_keys(snap,identifier,findings,baseline):
+    configs=[r['id'] for r in snap['configuration']['configurations']]
+    result={}
+    unchanged=not baseline or baseline['snapshot_id']==identifier
+    for item in findings:
+        if (item['status'],item.get('request_type','semantic'))==('unverified','semantic'):
+            if item['rule_id']=='REQ-35' and unchanged:
+                continue
+            result[address(item)]=set(configs if item['rule_id'] in PER_CONFIG else configs[:1])
+    return result
+
+
+def evidence_index(events,identifier,phase,reuse):
+    result={}
     for event in events:
-        if event["kind"] != "semantic_evidence":
+        if event['kind']!='semantic_evidence':
             continue
-        entry = event["payload"]
-        if (entry["snapshot_id"] != identifier or entry["phase"] not in phases):
+        v=event['payload']
+        if v['snapshot_id']!=identifier or not (v['phase']==phase or reuse and v['phase']=='baseline'):
             continue
-        artifact = entry["artifact"]
-        for rule in entry["rule_ids"]:
-            key = (rule, artifact["path"], artifact["locator"])
-            index.setdefault(key, {})[entry["configuration_id"]] = entry
-    return index
+        owner=v['artifact']
+        for rule in v['rule_ids']:
+            key=rule,owner['path'],owner['locator']
+            result.setdefault(key,{})[v['configuration_id']]=v
+    return result
 
 
-def semantic_resolution(configurations, finding, index, phase, reuse):
-    key = finding["rule_id"], finding["path"], finding["locator"]
-    by_config = index.get(key, {})
-    priority = {"conflict": 0, "fail": 1, "unverified": 2, "pass": 3}
-    statuses = set()
-    producers = []
-    for config in configurations:
-        record = by_config.get(config)
-        if record is None:
-            statuses.add("unverified")
+def validate_citations(v,rows):
+    for citation in v['evidence']:
+        shape(citation,'path sha256 locator')
+        row=rows[citation['path']]
+        require(row['sha256']==citation['sha256'],'Stale citation')
+        where=text(citation['locator'])
+        if where!='file':
+            match=re.fullmatch(r'line:(\d+)(?::unit:\d+)?',where)
+            require(match and 1<=int(match[1])<=(row['text_lines'] or 0),'Use a current file or line locator')
+
+
+def validate_semantic(v,snap,identifier,keys):
+    src=v['artifact']
+    shape(src,'path source_sha256 locator')
+    require(v['status'] in ('pass','fail','conflict','unverified'))
+    require(len(text(v['rationale']).split())>=3,'Explain the source-specific judgment')
+    rows={row['path']:row for row in snap['files']+snap['external']}
+    rows['@project']=dict(sha256=identifier,text_lines=None)
+    require(rows[src['path']]['sha256']==src['source_sha256'],'Stale source digest')
+    for code in strings(v['rule_ids']):
+        key=code,src['path'],src['locator']
+        require(v['configuration_id'] in keys.get(key,set()),'No matching review request')
+    require(v['rule_ids'] and type(v['evidence'])==list and v['evidence'],'Reference actual evidence')
+    validate_citations(v,rows)
+
+
+def validate_command(command,test,root):
+    shape(command,'argv cwd environment')
+    cwd=Path(command['cwd'])
+    require(cwd.is_absolute() and cwd.resolve()==(root/test['cwd']).resolve() and cwd.resolve().is_relative_to(root)
+            and cwd.is_dir() and command['argv']==test['argv'],'Incorrect test invocation')
+
+
+def validate_environment(env):
+    require(isinstance(env,dict) and all(isinstance(s,str) for s in env.values()))
+    text(env['execution_tool'])
+    begin,end=(datetime.fromisoformat(env[k].replace('Z','+00:00')) for k in ('started_at','ended_at'))
+    require(begin.tzinfo and end.tzinfo and end>=begin,'Invalid execution interval')
+
+
+def validate_transcript(v):
+    shape(v['transcript'],'stdout stderr')
+    require(all(isinstance(s,str) for s in v['transcript'].values()),'Invalid transcript')
+    require(any(s.strip() for s in v["transcript"].values()),"Supply actual execution output")
+
+
+def validate_result(v,stats,config,test):
+    result=v['result']
+    shape(result,'status exit_code assertion_ids')
+    require(type(result['exit_code']) is int and result['status']==('pass' if result['exit_code']==0 else 'fail'))
+    actual=set(strings(result['assertion_ids']))
+    proof={r['id'] for r in stats['assertions'] if r['kind']=='test'}
+    require(actual<=proof|{f"test:{config['id']}:{test['id']}"},'Unknown assertion')
+    validate_transcript(v)
+
+
+def validate_test(v,snap,stats,config):
+    test,=[item for item in config['tests'] if item['id']==v['test_id']]
+    command=v['command']
+    validate_command(command,test,Path(snap['root']))
+    env=command['environment']
+    validate_environment(env)
+    if any(row['path'].lower().endswith('.rs') and row['role']=='maintained' for row in snap['files']):
+        require(any(env.get(k,'').strip() for k in ('rustc_version','rust_runner')),'Rust execution requires runner evidence')
+    validate_result(v,stats,config,test)
+
+
+def validate_producer(v):
+    shape(v['producer'],'kind session_id')
+    require(v['producer']['kind']=='agent' and text(v['producer']['session_id']))
+
+
+def validate_batch(values,snap,key,findings,stats,baseline):
+    require(isinstance(values,list) and values,'Empty batch')
+    scope=review_keys(snap,key,findings,baseline)
+    fields={'semantic_evidence':'rule_ids artifact status rationale evidence',
+            'test_evidence':'test_id command result transcript'}
+    for v in values:
+        require(v['kind'] in fields,'Only review and test records are accepted')
+        shape(v,'version kind snapshot_id phase configuration_id producer '+fields[v['kind']])
+        require(type(v['version']) is int and v['version']==1)
+        require(v['snapshot_id']==key,'Stale snapshot. Verify again.')
+        require(v['phase']==('candidate' if baseline else 'baseline'),'Wrong review phase')
+        validate_producer(v)
+        config,=[c for c in snap['configuration']['configurations'] if c['id']==v['configuration_id']]
+        if v['kind']=='semantic_evidence':
+            validate_semantic(v,snap,key,scope)
+        else:
+            validate_test(v,snap,stats,config)
+
+
+def current_results(events,key,phase,reuse):
+    current={}
+    for e in events:
+        if e['kind']=='test_evidence':
+            v=e['payload']
+            if v['snapshot_id']==key and (v['phase']==phase or reuse and v['phase']=='baseline'):
+                current[v['configuration_id'],v['test_id']]=v['result']
+    return current
+
+
+def configuration_findings(cfg,current,expected,phase):
+    name=cfg['id']
+    missing=expected.copy()
+    if not cfg['tests']:
+        yield gap(30,'@project','Missing test plan for '+name)
+    for test in cfg['tests']:
+        testid=test['id']
+        proof=current.get((name,testid))
+        if proof and proof['status']=='pass' and proof['assertion_ids']:
+            missing.difference_update(proof['assertion_ids'])
             continue
-        statuses.add(record["status"])
-        if record["status"] == "pass":
-            producers.append(record["producer"]["session_id"])
-    status = min(statuses, key=priority.get, default="unverified")
-    result = {
-        **finding,
-        "configuration_ids": configurations,
-        "phase": phase,
-        "request_type": "semantic",
-        "status": status,
-    }
-    if status == "pass":
-        result.update(
-            evidence_kind="agent-attested",
-            reuse_reason="Exact baseline/candidate snapshot equality" if reuse else None,
-            producer_ids=producers,
-        )
-    return status == "pass", result
+        yield issue(30,'@project',dict(configuration=name,test=testid),'verified passing transcript',
+                    'Execute the declared test separately','fail' if proof else 'unverified',
+                    f'test:{name}:{testid}',request_type='test',phase=phase,test_id=testid,
+                    configuration_id=name,expected_assertion_ids=sorted(expected))
+    if missing:
+        yield issue(10,'@project',dict(configuration=name,missing=sorted(missing)),'all current assertions',
+                    'Missing execution coverage','unverified',locator='coverage:'+name,request_type='capability')
 
 
-def tests_pending(snapshot, identifier, stats, events, phase, reuse=False):
-    findings = []
-    configs = snapshot["configuration"]["configurations"]
-    for config in configs:
-        required = {item["id"] for item in stats["assertions"] if item["kind"] == "test"}
-        pending, executed = configuration_tests(
-            snapshot, identifier, config, required, events, phase, reuse
-        )
-        findings.extend(pending)
-        if not config["tests"] or not required <= executed:
-            findings.append(
-                issue(
-                    "REQ-10",
-                    "@project",
-                    {"configuration": config["id"], "missing": sorted(required - executed)},
-                    "executed protected assertions in each declared configuration",
-                    "Test/configuration coverage incomplete", status="unverified",
-                    request_type="capability",
-                )
-            )
-    if not configs:
-        findings.append(
-            issue(
-                "REQ-10",
-                "@project",
-                "no configurations",
-                "executed protected assertions",
-                "Test/configuration coverage incomplete", status="unverified",
-                request_type="capability",
-            )
-        )
-    return findings
+def test_findings(snap,key,events,phase,stats,reuse):
+    current=current_results(events,key,phase,reuse)
+    expected={r['id'] for r in stats['assertions'] if r['kind']=='test'}
+    for cfg in snap['configuration']['configurations']:
+        yield from configuration_findings(cfg,current,expected,phase)
 
 
-def configuration_tests(snapshot, identifier, config, required, events, phase, reuse):
-    findings = []
-    executed = set()
-    for test in config["tests"]:
-        criteria = {
-            "snapshot_id": (identifier,),
-            "configuration_id": (config["id"],),
-            "test_id": (test["id"],),
-            "phase": (phase, "baseline") if reuse else (phase,),
-        }
-        value = latest(events, "test_evidence", criteria)
-        if value is not None and value["result"]["status"] == "pass":
-            executed.update(value["result"]["assertion_ids"])
+def review_result(row,proofs,required,phase,reuse):
+    left=sorted(c for c in required if proofs.get(c,{}).get('status')!='pass')
+    if not left:
+        reused=reuse and any(v['phase']=='baseline' for v in proofs.values())
+        return dict(row,status='pass',evidence_kind='agent-supplied',
+                    configuration_ids=sorted(required),reused_baseline=reused)
+    priority={'conflict':0,'unverified':1,'fail':2}
+    state=min((proofs.get(c,{}).get('status','unverified') for c in left),key=priority.__getitem__)
+    return dict(row,phase=phase,request_type='semantic',configuration_ids=left,status=state)
+
+
+def evaluate(snap,key,findings,stats,events,baseline):
+    phase='candidate' if baseline else 'baseline'
+    reuse=(baseline or {}).get('snapshot_id')==key
+    keys=review_keys(snap,key,findings,baseline)
+    index=evidence_index(events,key,phase,reuse)
+    pending=list(test_findings(snap,key,events,phase,stats,reuse))
+    freeze=not pending
+    done=[]
+    for row in findings:
+        k=address(row)
+        if k not in keys:
+            if (row['rule_id'],row.get('request_type'))!=('REQ-35','semantic'):
+                pending.append(row)
+                freeze=freeze and not row.get('baseline_blocking')
             continue
-        finding = issue(
-            "REQ-33" if snapshot["mode"] == "rust" else "REQ-10",
-            f'@tests/{config["id"]}/{test["id"]}',
-            "execution evidence missing",
-            "actual current passing test evidence",
-            "Record actual test execution", status="unverified",
-            request_type="test",
-            configuration_id=config["id"],
-            test_id=test["id"],
-            phase=phase,
-            command=test,
-            expected_assertion_ids=sorted(required),
-        )
-
-        if value is not None:
-            finding["status"] = value["result"]["status"]
-        findings.append(finding)
-    return findings, executed
-
-
-def baseline_pending(snapshot, identifier, findings, stats, events, summary=False):
-    duties = [item for item in findings if item["rule_id"] in BASELINE_RULES]
-    pending, _ = resolve_semantics(snapshot, identifier, duties, events, "baseline")
-    inventory = [
-        item
-        for item in findings
-        if item["status"] == "unverified" and (item["rule_id"] == "REQ-31" or item.get("baseline_blocking"))
-    ]
-    gaps = pending + tests_pending(snapshot, identifier, stats, events, "baseline") + inventory
-    if summary:
-        return [
-            issue(
-                "REQ-30",
-                "@project",
-                len(gaps),
-                "complete original baseline evidence",
-                "Baseline is not frozen; do not repair yet", status="unverified",
-                request_type="capability",
-            )
-        ]
-    return gaps
-
-
-def evaluate(snapshot, identifier, findings, stats, events, baseline):
-    changed = baseline is not None and baseline["snapshot_id"] != identifier
-    findings = [item for item in findings if item["rule_id"] != "REQ-35" or changed]
-    phase = "candidate" if baseline else "baseline"
-    reuse = baseline is not None and baseline["snapshot_id"] == identifier
-    pending, resolved = resolve_semantics(snapshot, identifier, findings, events, phase, reuse)
-    pending.extend(tests_pending(snapshot, identifier, stats, events, phase, reuse))
-    comparison = baseline
-    outcome = {
-        "status": "awaiting_baseline",
-        "reason": "Freeze original tests and contracts before cleanup.",
-    }
-    if baseline is None:
-        stats["size_profile"] = measure_groups(snapshot)
-        comparison = original_contract(events)
-        pending.extend(baseline_pending(snapshot, identifier, findings, stats, events, summary=True))
-    else:
-        outcome = compare_snapshots(baseline["snapshot"], snapshot)
-        stats["size_profile"] = outcome.pop("after")
-        outcome["baseline_snapshot_id"] = baseline["snapshot_id"]
-    pending.extend(preserved_contracts(snapshot, stats, comparison))
-    stats["cleanup"] = {**outcome, "changed": changed}
-    return pending, resolved
-
-
-def validate_reference(reference, snapshot, identifier, source_field="sha256"):
-    keys(reference, ("path", source_field, "locator"))
-    require(nonempty_string(reference["locator"]), "Missing source locator")
-    records = {item["path"]: item["sha256"] for item in snapshot["files"] + snapshot["external"]}
-    records["@project"] = identifier
-    path = reference["path"]
-    require(path in records, f"Evidence path is outside assessed inventory: {path}")
-    require(reference[source_field] == records[path], f"Stale source digest: {path}")
-    if source_field == "source_sha256":
-        return
-    raw = b"" if path == "@project" else read_source(snapshot, path)
-    line = re.fullmatch(r"line:(\d+)(?::unit:\d+)?", reference["locator"])
-    if line and path != "@project":
-        length = len(raw.decode("utf-8").splitlines())
-        require(1 <= int(line.group(1)) <= length, "Evidence line does not exist")
-    elif path != "@project" and reference["locator"] != "file":
-        symbol = re.split(r"::|\.", reference["locator"].removeprefix("module:"))[-1]
-        symbol = re.sub(r":\d+$", "", symbol)
-        require(
-            symbol in raw.decode("utf-8"),
-            "Supporting symbol/passage locator does not exist",
-        )
-
-
-def review_keys(snapshot, identifier, findings, baseline):
-    phase = 'candidate' if baseline else 'baseline'
-    requests, _ = resolve_semantics(snapshot, identifier, findings, [], phase)
-    available = {}
-    for item in requests:
-        if item.get('request_type') == 'semantic':
-            key = (item['rule_id'], item['path'], item['locator'])
-            available.setdefault(key, set()).update(item['configuration_ids'])
-    return available
-
-
-def validate_semantic(value, snapshot, identifier, available):
-    require(value['status'] in {'pass', 'fail', 'unverified', 'conflict'},
-            'Invalid semantic status')
-    require(nonempty_string(value['rationale']), 'Missing rationale')
-    require(len(value['rationale'].split()) >= 3,
-            'Provide a specific rationale rather than a generic all-clear')
-    generic = ' '.join(re.findall(r'\w+', value['rationale'].lower()))
-    require(generic not in {'everything is fine', 'looks good to me', 'all checks pass',
-                           'there are no issues', 'it is all clear'},
-            'Generic all-clear is insufficient evidence')
-    require(bool(value['rule_ids']), 'Missing rule coverage')
-    require(len(set(value['rule_ids'])) == len(value['rule_ids']), 'Invalid rule coverage')
-    validate_reference(value['artifact'], snapshot, identifier, 'source_sha256')
-    require(value['evidence'], 'Provide actual supporting evidence')
-    for reference in value['evidence']:
-        validate_reference(reference, snapshot, identifier)
-    for rule in value['rule_ids']:
-        require(rule in SEMANTIC_RULES,
-                'This rule requires measurements or capability evidence')
-        path = value['artifact']['path']
-        locator = value['artifact']['locator']
-        key = (rule, path, locator)
-        configurations = available.get(key, ())
-        require(value['configuration_id'] in configurations,
-                f'No semantic duty at this artifact/locator: {rule}')
-
-
-def validate_test(value, snapshot, stats):
-    command = checked_record(value["command"], argv=list, cwd=str, environment=dict)
-    result = checked_record(value["result"], status=EVIDENCE_STATUSES, exit_code=None, assertion_ids=list)
-    transcript = checked_record(value["transcript"], stdout=str, stderr=str)
-    config = identified(snapshot['configuration']['configurations'], value['configuration_id'])
-    test = identified(config['tests'], value['test_id'])
-    require(command["argv"] == test["argv"], "Test command differs from declared obligation")
-    require(
-        Path(command["cwd"]).resolve() == (Path(snapshot["root"]) / test["cwd"]).resolve(),
-        "Test working tree/cwd differs from assessed candidate",
-    )
-    require(type(result["exit_code"]) in (int, type(None)), "Invalid exit status")
-    require(result['status'] != 'pass' or result['exit_code'] == 0, 'Passing test has nonzero exit status')
-    assertions = {item['id']: item for item in stats['assertions'] if item['kind'] == 'test'}
-    known = assertions.keys() | {f'test:{config["id"]}:{test["id"]}'}
-    require(set(result['assertion_ids']) <= known, 'Unknown assertion execution coverage')
-    require(result['status'] != 'pass' or bool(result['assertion_ids']), 'Missing passing assertion execution coverage')
-    covered = filter(None, map(assertions.get, result["assertion_ids"]))
-    sources = dict(map(itemgetter("path", "sha256"), snapshot["files"]))
-    for path in set(map(itemgetter("path"), covered)):
-        validate_reference(dict(path=path, sha256=sources[path], locator="file"), snapshot, value["snapshot_id"])
-    require(bool("".join(transcript.values()).strip()), "Exit code alone is insufficient evidence")
-    environment = command["environment"]
-    require(set(map(type, environment.values())) <= {str}, "Environment evidence must contain string facts")
-    require(
-        {"started_at", "ended_at", "execution_tool"} <= environment.keys(),
-        "Missing actual execution provenance/timing",
-    )
-    started = datetime.fromisoformat(environment["started_at"])
-    ended = datetime.fromisoformat(environment["ended_at"])
-    require(started.tzinfo is not None, "Start time must include timezone")
-    require(ended.tzinfo is not None, "End time must include timezone")
-    require(ended >= started, "End precedes start")
-    require(nonempty_string(environment["execution_tool"]), "Missing execution tool")
-    rust = any(path.lower().endswith(".rs") for path in stats["analyzed_code_paths"])
-    runner = environment.get("rustc_version", "") + environment.get("rust_runner", "")
-    require(not rust or nonempty_string(runner), "Rust execution requires actual toolchain/runner evidence")
-
-
-def validate_event(value, snapshot, identifier, available, stats, baseline):
-    fields = dict(version=int, kind=str, snapshot_id=str, configuration_id=str, phase=str, producer=dict)
-    payloads = {
-        "semantic_evidence": dict(rule_ids=list, artifact=dict, status=str, rationale=str, evidence=list),
-        "test_evidence": dict(test_id=str, command=dict, result=dict, transcript=dict),
-    }
-    require(type(value) is dict, "Evidence must be a JSON object")
-    require(value.get("kind") in payloads, "Caller event kind is not permitted")
-    checked_record(value, **fields, **payloads[value["kind"]])
-    require(value["version"] == 1, "Unsupported evidence version")
-    require(value["snapshot_id"] == identifier, "Stale snapshot; verify current source before recording")
-    identified(snapshot["configuration"]["configurations"], value["configuration_id"])
-    require(value["phase"] in {"baseline", "candidate"}, "Invalid evidence phase")
-    require(
-        value["phase"] != "candidate" or baseline is not None,
-        "Freeze the original baseline before candidate evidence",
-    )
-    require(value["phase"] != "baseline" or baseline is None, "Original baseline is already frozen")
-    producer = checked_record(value["producer"], kind=str, session_id=str)
-    require(producer['kind'] == 'agent', 'Evidence producer must be identified as agent-supplied')
-    require(nonempty_string(producer['session_id']), 'Missing actual producer identity')
-    if value["kind"] == "semantic_evidence":
-        require("REQ-35" not in value["rule_ids"] or
-                (baseline is not None and baseline["snapshot_id"] != identifier),
-                "Cleanup review requires a changed frozen baseline")
-        validate_semantic(value, snapshot, identifier, available)
-    else:
-        validate_test(value, snapshot, stats)
-    return value
+        result=review_result(row,index.get(k,{}),keys[k],phase,reuse)
+        if result['status']=='pass':
+            done.append(result)
+        else:
+            pending.append(result)
+            freeze=freeze and row['rule_id'] not in CONTRACT
+    return pending,done,freeze

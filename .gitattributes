@@ -1,5 +1,4 @@
 .github export-ignore
 .gitattributes export-ignore
 .gitignore export-ignore
-tests export-ignore
 profiles/MEASURE_*.md -text
