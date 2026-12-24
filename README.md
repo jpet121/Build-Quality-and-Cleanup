@@ -37,6 +37,7 @@ Open PowerShell in the extracted folder. Create a virtual environment here, outs
 python -m venv .venv
 $python = '.\.venv\Scripts\python.exe'
 & $python -m pip install --only-binary=:all: -r requirements.txt
+& $python -B views.py profiles --profiles
 & $python -B audit.py --help
 & $python -B audit.py audit --compact --project 'C:\project' --mode python --scope 'C:\scope.json' --runs-dir 'C:\audit-runs'
 ```
@@ -98,7 +99,7 @@ python -B views.py result.json --unpack
 ```
 
 Unpack restores compact-v1. Use --pack to convert an existing compact response. A partial-v1 slice retains recorded gates and original manifest indexes as string keys. It cannot establish current verification or complete coverage.
-Optional reference profiles are separate from the audit. Run `python -B views.py PROFILE_DIRECTORY --profiles` on the original handoff or an exact relocated copy. The supplied directory must contain MEASURE_CODE.md, MEASURE_REPO.md and MEASURE_DOCS_AND_GATES.md. Preserve source bytes and provenance. Stop if any pinned SHA-256 differs.
+The [profiles](profiles/) folder contains all three measurement files. The verification command checks their SHA-256 hashes. Stop if any file is missing or changed. The source IDs in the code profile record its history. The selected class policy appears at the end of that file.
 
 ## Recover or relocate
 

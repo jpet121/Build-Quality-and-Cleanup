@@ -25,8 +25,8 @@ Compare category bytes, lines, files, duplicates, limits, assertions, tests and 
 
 ## Preserve contracts and measure cleanup
 
-Use the approved measurement profiles in the requirements handoff.
-Verify all three pinned files with views.py --profiles before use. Missing or changed profiles block dependent checks.
+Use the three measurement profiles included in [profiles](profiles/).
+Verify all three pinned files with views.py profiles --profiles before use. Missing or changed profiles block dependent checks.
 Freeze actual original tests and contracts before repair. Preserve assertions from intake.
 After edits rerun verification and tests. Submit current reviews. Explain baseline reuse only for identical snapshots.
 Preserve protected identities and locations, debug values, counts, provenance, run associations, partial ledgers and immutable recovery parents.

@@ -39,6 +39,11 @@ class SavedViews(unittest.TestCase):
             views.select(data, 'rule_id', 'missing')
 
 
+    def test_bundled_profiles_match_pinned_bytes(self):
+        folder = Path(__file__).resolve().parents[1] / 'profiles'
+        self.assertTrue((folder / 'ACCEPTANCE_EXAMPLES.md').is_file())
+        self.assertEqual(views.profiles(folder)['verified_profiles'], views.PROFILES)
+
     def test_profile_directory_and_missing_files(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
