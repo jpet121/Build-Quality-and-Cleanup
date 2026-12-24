@@ -14,6 +14,8 @@ A saved audit ties each finding to the files included in the review.
 
 ## Quick start
 
+Use this folder on its own with any supported project. Install Python 3.14 and follow the [setup instructions](#set-up-and-run-the-audit) below.
+
 Start with passing tests and a defined project scope.
 
 1. Read [the requirements](REQUIREMENTS.md) and [agent duties](AGENTS.md).
@@ -27,14 +29,19 @@ You get a saved review for the selected project scope.
 
 Check the evidence against the [protocol](PROTOCOL.md). Run final verification after cleanup. The audit covers only the declared scope.
 
-## Start BUILD cleanup
+## Set up and run the audit
 
-Open PowerShell in this folder:
+Open PowerShell in the extracted folder. Create a virtual environment here, outside the project you are auditing. Replace the example project, scope and results paths with your own.
 
 ```powershell
-$python = '..\.build-quality-env\Scripts\python.exe'
+python -m venv .venv
+$python = '.\.venv\Scripts\python.exe'
+& $python -m pip install --only-binary=:all: -r requirements.txt
+& $python -B audit.py --help
 & $python -B audit.py audit --compact --project 'C:\project' --mode python --scope 'C:\scope.json' --runs-dir 'C:\audit-runs'
 ```
+
+On Linux, use `python3.14 -m venv .venv`, then run the same pip and audit commands with `.venv/bin/python` in place of `& $python` and local paths.
 
 Use `python`, `rust` or `mixed`. Edit [scope](scope.example.json) outside the target. Keep keys, nesting and true provenance.
 Store runs outside target and protected paths. Elsewhere use absolute `audit.py`.
@@ -91,7 +98,7 @@ python -B views.py result.json --unpack
 ```
 
 Unpack restores compact-v1. Use --pack to convert an existing compact response. A partial-v1 slice retains recorded gates and original manifest indexes as string keys. It cannot establish current verification or complete coverage.
-Run `python -B views.py PROFILE_DIRECTORY --profiles` on the original handoff or an exact relocated copy. The supplied directory must contain MEASURE_CODE.md, MEASURE_REPO.md and MEASURE_DOCS_AND_GATES.md. Preserve source bytes and provenance. Stop if any pinned SHA-256 differs.
+Optional reference profiles are separate from the audit. Run `python -B views.py PROFILE_DIRECTORY --profiles` on the original handoff or an exact relocated copy. The supplied directory must contain MEASURE_CODE.md, MEASURE_REPO.md and MEASURE_DOCS_AND_GATES.md. Preserve source bytes and provenance. Stop if any pinned SHA-256 differs.
 
 ## Recover or relocate
 
